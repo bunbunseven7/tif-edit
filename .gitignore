@@ -1,0 +1,9 @@
+# ビルド結果
+bin/
+obj/
+dist/
+*.user
+.vs/
+
+# テストが作るサンプル（tests/CoreTest を実行すると作り直される）
+tests/samples/

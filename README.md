@@ -23,6 +23,10 @@
 | 複数ページ、縦横で dpi が違う FAX（204×98dpi など） | 正しい比率で表示 |
 | パレット・16bit・CMYK・レイヤーつき | 表示と印刷のみ（「編集できません」と表示） |
 
+## インストール
+[Releases](../../releases) から `TifEdit_Setup_x.y.z.exe` をダウンロードして実行します（管理者権限は不要）。
+zip 版は、展開して `TifEdit.exe` を起動するだけで使えます。
+
 ## 動作環境
 - Windows 10 / 11（64bit）
 - 配布用 exe は .NET 10 を同梱しているため、事前のインストールは不要
@@ -37,7 +41,7 @@ dotnet run --project tests/CoreTest -c Release
 # 開発用に起動
 dotnet run --project src/TifEdit
 
-# 配布物（テスト → 単一 exe）を dist/TifEdit に作る
+# 配布物（テスト → 単一 exe → zip → インストーラー）を dist に作る（インストーラーには Inno Setup 6 が必要）
 ./build.ps1
 ```
 
@@ -48,6 +52,8 @@ src/TifEdit/          画面（WPF）
 src/TifEdit/Dialogs/  上書き確認・印刷・メッセージの画面
 tests/CoreTest/       サンプルTIFを作って Core を確かめるテスト
 docs/                 操作説明・配布手順
+installer/            インストーラー（Inno Setup）
+assets/               アイコン（make-icon.ps1 で作り直せる）
 ```
 
 ## 資料
