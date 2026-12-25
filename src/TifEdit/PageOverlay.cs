@@ -18,6 +18,14 @@ public sealed class PageOverlay : FrameworkElement
     public IReadOnlyList<PixelRect> Markers { get; set; } = Array.Empty<PixelRect>();
     public ISet<int> Excluded { get; set; } = new HashSet<int>();
 
+    // 描いている途中の線・四角（確定するまで画像は変えない）
+    public IReadOnlyList<Point>? Stroke { get; set; }
+    public (Point a, Point b)? Shape { get; set; }
+    public bool ShapeFill { get; set; }
+    /// <summary>線の太さ（縦の画素）。</summary>
+    public double InkWidthPx { get; set; }
+    public Color InkColor { get; set; } = Colors.Black;
+
     const double MarkerRadius = 10;
 
     static readonly Pen SelPen = MakePen("#2563EB", 1.5, true);
@@ -41,8 +49,8 @@ public sealed class PageOverlay : FrameworkElement
 
     public PageOverlay() => IsHitTestVisible = false;
 
-    double Sx => ActualWidth / ImageWidth;
-    double Sy => ActualHeight / ImageHeight;
+    public double Sx => ActualWidth / ImageWidth;
+    public double Sy => ActualHeight / ImageHeight;
 
     public Rect ToScreen(PixelRect r) => new(r.X * Sx, r.Y * Sy, r.Width * Sx, r.Height * Sy);
     public Point ToPixel(Point screen) => new(screen.X / Sx, screen.Y / Sy);
@@ -94,6 +102,28 @@ public sealed class PageOverlay : FrameworkElement
                 double rw = Math.Max(1.6, m.Width * Sx / 2), rh = Math.Max(1.6, m.Height * Sy / 2);
                 dc.DrawEllipse(DotBrush, null, c, Math.Min(rw, 5), Math.Min(rh, 5));
             }
+        }
+
+        if (Stroke is { Count: > 0 } st)
+        {
+            // 半透明のペン：仕上がりに近い見え方（重なっても濃くならないよう1つの形で描く）
+            var brush = new SolidColorBrush(Color.FromArgb(0x99, InkColor.R, InkColor.G, InkColor.B));
+            var pen = new Pen(brush, Math.Max(1, InkWidthPx * Sy)) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round, LineJoin = PenLineJoin.Round };
+            var pts = st.Select(q => new Point(q.X * Sx, q.Y * Sy)).ToList();
+            if (pts.All(q => (q - pts[0]).Length < 0.5)) dc.DrawEllipse(brush, null, pts[0], pen.Thickness / 2, pen.Thickness / 2);
+            else
+            {
+                var sg = new StreamGeometry();
+                using (var ctx = sg.Open()) { ctx.BeginFigure(pts[0], false, false); ctx.PolyLineTo(pts.Skip(1).ToList(), true, true); }
+                dc.DrawGeometry(null, pen, sg);
+            }
+        }
+
+        if (Shape is { } sh)
+        {
+            var r = new Rect(new Point(sh.a.X * Sx, sh.a.Y * Sy), new Point(sh.b.X * Sx, sh.b.Y * Sy));
+            if (ShapeFill) dc.DrawRectangle(new SolidColorBrush(Color.FromArgb(0x70, InkColor.R, InkColor.G, InkColor.B)), null, r);
+            dc.DrawRectangle(null, new Pen(new SolidColorBrush(InkColor), Math.Max(1, InkWidthPx * Sy)) { LineJoin = PenLineJoin.Miter }, r);
         }
 
         if (CursorAt is { } p)

@@ -27,6 +27,11 @@ public sealed class PageInfo
     public int RowsPerStrip { get; init; }
     public bool IsTiled { get; init; }
     public byte[]? Icc { get; init; }
+    /// <summary>色以外の追加の値（透明度など）の数。8bit×4 の RGB＋α など。</summary>
+    public int ExtraSamples { get; init; }
+    public short[] ExtraSampleTypes { get; init; } = Array.Empty<short>();
+    /// <summary>古い形式のJPEG（6）など、行ごとに読めないためカラーとしてまとめて読む。</summary>
+    public bool DecodeViaRgba { get; init; }
     public Dictionary<TiffTag, string> TextTags { get; init; } = new();
     public List<string> OtherInfo { get; init; } = new();
 
@@ -102,6 +107,7 @@ public sealed class TiffFile : IDisposable
     {
         Compression.NONE, Compression.CCITTRLE, Compression.CCITTFAX3, Compression.CCITTFAX4, Compression.LZW,
         Compression.JPEG, Compression.ADOBE_DEFLATE, Compression.DEFLATE, Compression.PACKBITS,
+        Compression.OJPEG,   // 古い形式のJPEG。保存は新しい形式のJPEG（またはLZW）にする
     };
 
     public static string CompressionName(Compression c) => c switch
@@ -111,7 +117,8 @@ public sealed class TiffFile : IDisposable
         Compression.CCITTFAX3 => "G3圧縮",
         Compression.CCITTFAX4 => "G4圧縮",
         Compression.LZW => "LZW圧縮",
-        Compression.OJPEG or Compression.JPEG => "JPEG圧縮",
+        Compression.OJPEG => "JPEG圧縮（旧形式）",
+        Compression.JPEG => "JPEG圧縮",
         Compression.ADOBE_DEFLATE or Compression.DEFLATE => "ZIP圧縮",
         Compression.PACKBITS => "PackBits圧縮",
         _ => $"圧縮{(int)c}",
@@ -129,7 +136,8 @@ public sealed class TiffFile : IDisposable
     public string? FileUnsupportedReason { get; private set; }
     public bool Editable => FileUnsupportedReason == null && Pages.All(p => p.Editable);
     public string? UnsupportedReason => FileUnsupportedReason ?? Pages.FirstOrDefault(p => !p.Editable)?.UnsupportedReason;
-    public bool IsJpeg => Pages.Any(p => p.Compression == Compression.JPEG);
+    public bool IsJpeg => Pages.Any(p => p.Compression is Compression.JPEG or Compression.OJPEG);
+    public bool HasOldJpeg => Pages.Any(p => p.Compression == Compression.OJPEG);
 
     static TiffFile() => Tiff.SetErrorHandler(new QuietErrorHandler());
 
@@ -248,12 +256,32 @@ public sealed class TiffFile : IDisposable
 
         string? reason = null;
         PixelKind? kind = null;
+        int extra = 0;
+        short[] extraTypes = Array.Empty<short>();
+        bool viaRgba = false;
+        bool gray = pm is Photometric.MINISWHITE or Photometric.MINISBLACK;
         if (w <= 0 || h <= 0) reason = "画像の大きさが読み取れません。";
         else if (planar != PlanarConfig.CONTIG && spp > 1) reason = "色ごとに分かれた形式（planar）のため、編集できません。";
         else if (!Writable.Contains(comp)) reason = $"{CompressionName(comp)}（{(int)comp}）は保存に対応していないため、編集できません。";
-        else if (spp == 1 && bps == 1 && pm is Photometric.MINISWHITE or Photometric.MINISBLACK) kind = PixelKind.Bilevel;
-        else if (spp == 1 && bps == 8 && pm is Photometric.MINISWHITE or Photometric.MINISBLACK) kind = PixelKind.Gray8;
+        else if (comp == Compression.OJPEG)
+        {
+            // 古い形式のJPEG：まとめてカラーで読み、保存は新しい形式で書く
+            if (bps == 8 && spp == 1 && gray) kind = PixelKind.Gray8;
+            else if (bps == 8 && spp == 3 && pm is Photometric.YCBCR or Photometric.RGB) kind = PixelKind.Rgb8;
+            else reason = $"この古い形式のJPEG（{bps}bit×{spp}）は編集できません。";
+            viaRgba = kind != null;
+        }
+        else if (spp == 1 && bps == 1 && gray) kind = PixelKind.Bilevel;
+        else if (spp == 1 && bps == 8 && gray) kind = PixelKind.Gray8;
         else if (spp == 3 && bps == 8 && (pm == Photometric.RGB || (pm == Photometric.YCBCR && comp == Compression.JPEG))) kind = PixelKind.Rgb8;
+        else if (bps == 8 && comp != Compression.JPEG && ((gray && spp >= 2) || (pm == Photometric.RGB && spp >= 4)))
+        {
+            // 色＋透明度など（8bit×4 の RGB＋α、8bit×2 のグレー＋α）
+            kind = gray ? PixelKind.Gray8 : PixelKind.Rgb8;
+            extra = spp - (gray ? 1 : 3);
+            var es = tif.GetField(TiffTag.EXTRASAMPLES);
+            if (es != null && es.Length >= 2 && es[1].ToShortArray() is { } arr) extraTypes = arr;
+        }
         else if (pm == Photometric.SEPARATED) reason = "CMYKの画像は、まだ編集できません（第3段階で対応予定）。";
         else if (pm == Photometric.PALETTE) reason = "パレット形式の画像は編集できません。";
         else if (bps == 16) reason = "16bitの画像は、まだ編集できません（第2段階で対応予定）。";
@@ -288,6 +316,9 @@ public sealed class TiffFile : IDisposable
             RowsPerStrip = tif.IsTiled() ? 0 : GetInt(tif, TiffTag.ROWSPERSTRIP, h),
             IsTiled = tif.IsTiled(),
             Icc = icc,
+            ExtraSamples = extra,
+            ExtraSampleTypes = extraTypes,
+            DecodeViaRgba = viaRgba,
             TextTags = text,
             OtherInfo = other,
         };
@@ -304,6 +335,11 @@ public sealed class TiffFile : IDisposable
             var tif = _tif ?? throw new InvalidOperationException("ファイルが閉じられています。");
             if (!tif.SetDirectory((short)p.Directory)) throw new InvalidDataException("ページを読み込めませんでした。");
             if (p.Kind == null) return DecodeRgba(tif, p);
+            if (p.DecodeViaRgba)
+            {
+                var rgb = DecodeRgba(tif, p);
+                return p.Kind == PixelKind.Gray8 ? rgb.ToGray() : rgb;
+            }
             if (p.Compression == Compression.JPEG && p.Photometric == Photometric.YCBCR)
                 tif.SetField(TiffTag.JPEGCOLORMODE, JpegColorMode.RGB);
 
@@ -371,6 +407,10 @@ public sealed class TiffFile : IDisposable
                     d[o + i] = (bit == 1) == oneIsWhite ? (byte)255 : (byte)0;
                 }
                 break;
+            case PixelKind.Gray8 when p.ExtraSamples > 0:
+            case PixelKind.Rgb8 when p.ExtraSamples > 0:
+                ConvertInExtra(p, src, srcOff, d, o, count, buf.Bpp);
+                break;
             case PixelKind.Gray8:
                 if (p.Photometric == Photometric.MINISWHITE)
                     for (int i = 0; i < count; i++) d[o + i] = (byte)(255 - src[srcOff + i]);
@@ -382,16 +422,49 @@ public sealed class TiffFile : IDisposable
         }
     }
 
-    static void ConvertOut(PageInfo p, PageBuffer buf, int y, byte[] dst)
+    /// <summary>色＋追加の値（透明度など）の行。透明度があれば白い紙の上に重ねた色にする（表示と同じ見た目）。</summary>
+    static void ConvertInExtra(PageInfo p, byte[] src, int srcOff, byte[] d, int o, int count, int bpp)
+    {
+        int spp = p.SamplesPerPixel;
+        int alphaType = p.ExtraSampleTypes.Length > 0 ? p.ExtraSampleTypes[0] : 0; // 0=不明 1=乗算済みα 2=α
+        bool invert = p.Photometric == Photometric.MINISWHITE;
+        for (int i = 0; i < count; i++)
+        {
+            int s = srcOff + i * spp;
+            int a = src[s + bpp];
+            for (int c = 0; c < bpp; c++)
+            {
+                int v = invert ? 255 - src[s + c] : src[s + c];
+                if (alphaType == 1) v = Math.Min(255, v + 255 - a);
+                else if (alphaType == 2) v = (v * a + 255 * (255 - a) + 127) / 255;
+                d[o + i * bpp + c] = (byte)v;
+            }
+        }
+    }
+
+    static void ConvertOut(OutputFormat f, PageBuffer buf, int y, byte[] dst)
     {
         var d = buf.Data;
         int o = y * buf.Stride;
         int w = buf.Width;
+        if (f.Extra > 0)
+        {
+            // 追加の値（透明度など）は「不透明」で書く。見た目は読み込んだときと同じ
+            int bpp = buf.Bpp, spp = bpp + f.Extra;
+            bool inv = f.Photometric == Photometric.MINISWHITE;
+            for (int i = 0; i < w; i++)
+            {
+                int s = o + i * bpp, t = i * spp;
+                for (int c = 0; c < bpp; c++) dst[t + c] = inv ? (byte)(255 - d[s + c]) : d[s + c];
+                for (int e = 0; e < f.Extra; e++) dst[t + bpp + e] = 255;
+            }
+            return;
+        }
         switch (buf.Kind)
         {
             case PixelKind.Bilevel:
                 Array.Clear(dst);
-                bool oneIsWhite = p.Photometric == Photometric.MINISBLACK;
+                bool oneIsWhite = f.Photometric == Photometric.MINISBLACK;
                 for (int i = 0; i < w; i++)
                 {
                     bool white = d[o + i] >= 128;
@@ -399,7 +472,7 @@ public sealed class TiffFile : IDisposable
                 }
                 break;
             case PixelKind.Gray8:
-                if (p.Photometric == Photometric.MINISWHITE)
+                if (f.Photometric == Photometric.MINISWHITE)
                     for (int i = 0; i < w; i++) dst[i] = (byte)(255 - d[o + i]);
                 else Buffer.BlockCopy(d, o, dst, 0, w);
                 break;
@@ -407,6 +480,26 @@ public sealed class TiffFile : IDisposable
                 Buffer.BlockCopy(d, o, dst, 0, w * 3);
                 break;
         }
+    }
+
+    /// <summary>保存するときの形式。元の形式のままにし、書けないものだけ置き換える。</summary>
+    public readonly record struct OutputFormat(PixelKind Kind, Compression Compression, Photometric Photometric, int Extra, bool KindChanged);
+
+    public static OutputFormat PlanOutput(PageInfo p, PixelKind kind, SaveOptions opt)
+    {
+        bool changed = kind != p.Kind;
+        var comp = p.Compression;
+        if (comp == Compression.OJPEG) comp = Compression.JPEG;              // 古い形式のJPEGは書けない
+        if (comp == Compression.JPEG && opt.JpegAsLzw) comp = Compression.LZW;
+        if (kind != PixelKind.Bilevel && comp is Compression.CCITTFAX3 or Compression.CCITTFAX4 or Compression.CCITTRLE)
+            comp = Compression.LZW;                                          // 白黒→カラーにしたページ
+        var pm = kind switch
+        {
+            PixelKind.Rgb8 => comp == Compression.JPEG ? Photometric.YCBCR : Photometric.RGB,
+            _ => changed || p.Photometric is not (Photometric.MINISWHITE or Photometric.MINISBLACK) ? Photometric.MINISBLACK : p.Photometric,
+        };
+        int extra = changed || comp == Compression.JPEG ? 0 : p.ExtraSamples;
+        return new OutputFormat(kind, comp, pm, extra, changed);
     }
 
     // ---------------------------------------------------------------- 書き出し
@@ -433,9 +526,10 @@ public sealed class TiffFile : IDisposable
 
     static void WritePage(Tiff t, PageInfo p, PageBuffer buf, int index, int count, SaveOptions opt)
     {
-        var comp = p.Compression;
-        if (comp == Compression.JPEG && opt.JpegAsLzw) comp = Compression.LZW;
+        var f = PlanOutput(p, buf.Kind, opt);
+        var comp = f.Compression;
         var kind = buf.Kind;
+        bool wasJpeg = p.Compression is Compression.JPEG or Compression.OJPEG;
 
         t.SetField(TiffTag.IMAGEWIDTH, buf.Width);
         t.SetField(TiffTag.IMAGELENGTH, buf.Height);
@@ -458,19 +552,25 @@ public sealed class TiffFile : IDisposable
             case PixelKind.Bilevel:
                 t.SetField(TiffTag.BITSPERSAMPLE, 1);
                 t.SetField(TiffTag.SAMPLESPERPIXEL, 1);
-                t.SetField(TiffTag.PHOTOMETRIC, p.Photometric);
+                t.SetField(TiffTag.PHOTOMETRIC, f.Photometric);
                 if (p.FillOrder == FillOrder.LSB2MSB) t.SetField(TiffTag.FILLORDER, FillOrder.LSB2MSB);
                 break;
             case PixelKind.Gray8:
                 t.SetField(TiffTag.BITSPERSAMPLE, 8);
-                t.SetField(TiffTag.SAMPLESPERPIXEL, 1);
-                t.SetField(TiffTag.PHOTOMETRIC, p.Photometric);
+                t.SetField(TiffTag.SAMPLESPERPIXEL, 1 + f.Extra);
+                t.SetField(TiffTag.PHOTOMETRIC, f.Photometric);
                 break;
             case PixelKind.Rgb8:
                 t.SetField(TiffTag.BITSPERSAMPLE, 8);
-                t.SetField(TiffTag.SAMPLESPERPIXEL, 3);
-                t.SetField(TiffTag.PHOTOMETRIC, comp == Compression.JPEG ? Photometric.YCBCR : Photometric.RGB);
+                t.SetField(TiffTag.SAMPLESPERPIXEL, 3 + f.Extra);
+                t.SetField(TiffTag.PHOTOMETRIC, f.Photometric);
                 break;
+        }
+        if (f.Extra > 0)
+        {
+            var types = new short[f.Extra];
+            for (int e = 0; e < f.Extra; e++) types[e] = e < p.ExtraSampleTypes.Length ? p.ExtraSampleTypes[e] : (short)0;
+            t.SetField(TiffTag.EXTRASAMPLES, f.Extra, types);
         }
 
         t.SetField(TiffTag.COMPRESSION, comp);
@@ -488,30 +588,30 @@ public sealed class TiffFile : IDisposable
             case Compression.JPEG:
                 t.SetField(TiffTag.JPEGQUALITY, opt.JpegQuality);
                 if (kind == PixelKind.Rgb8) t.SetField(TiffTag.JPEGCOLORMODE, JpegColorMode.RGB);
-                rows = 16 * Math.Max(1, (p.RowsPerStrip > 0 ? Math.Min(p.RowsPerStrip, 512) : 64) / 16);
+                rows = 16 * Math.Max(1, (p.RowsPerStrip > 0 && !f.KindChanged ? Math.Min(p.RowsPerStrip, 512) : 64) / 16);
                 break;
             case Compression.LZW:
             case Compression.ADOBE_DEFLATE:
             case Compression.DEFLATE:
-                if (kind != PixelKind.Bilevel && (p.Predictor == 2 || p.Compression == Compression.JPEG))
+                if (kind != PixelKind.Bilevel && (p.Predictor == 2 || wasJpeg || f.KindChanged))
                     t.SetField(TiffTag.PREDICTOR, BitMiracle.LibTiff.Classic.Predictor.HORIZONTAL);
-                rows = p.RowsPerStrip > 0 ? Math.Min(p.RowsPerStrip, buf.Height) : t.DefaultStripSize(0);
+                rows = p.RowsPerStrip > 0 && !f.KindChanged && !wasJpeg ? Math.Min(p.RowsPerStrip, buf.Height) : t.DefaultStripSize(0);
                 break;
             default:
-                rows = p.RowsPerStrip > 0 ? Math.Min(p.RowsPerStrip, buf.Height) : t.DefaultStripSize(0);
+                rows = p.RowsPerStrip > 0 && !f.KindChanged && !wasJpeg ? Math.Min(p.RowsPerStrip, buf.Height) : t.DefaultStripSize(0);
                 break;
         }
         t.SetField(TiffTag.ROWSPERSTRIP, Math.Max(1, rows));
 
-        if (p.Icc != null && kind == PixelKind.Rgb8) t.SetField(TiffTag.ICCPROFILE, p.Icc.Length, p.Icc);
+        if (p.Icc != null && kind == PixelKind.Rgb8 && !f.KindChanged) t.SetField(TiffTag.ICCPROFILE, p.Icc.Length, p.Icc);
         if (!opt.RemoveMetadata)
             foreach (var (tag, value) in p.TextTags)
                 t.SetField(tag, value);
 
-        var line = new byte[kind switch { PixelKind.Bilevel => (buf.Width + 7) / 8, PixelKind.Gray8 => buf.Width, _ => buf.Width * 3 }];
+        var line = new byte[kind == PixelKind.Bilevel ? (buf.Width + 7) / 8 : buf.Width * (buf.Bpp + f.Extra)];
         for (int y = 0; y < buf.Height; y++)
         {
-            ConvertOut(p, buf, y, line);
+            ConvertOut(f, buf, y, line);
             if (!t.WriteScanline(line, y)) throw new IOException($"{index + 1}ページ目の{y + 1}行目を書き込めませんでした。");
         }
     }

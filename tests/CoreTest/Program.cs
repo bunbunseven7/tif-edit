@@ -1,4 +1,5 @@
-﻿using BitMiracle.LibTiff.Classic;
+﻿using System.IO;
+using BitMiracle.LibTiff.Classic;
 using TifEdit.Core;
 
 // サンプルTIFを作り、読み込み→編集→保存→読み直しを確かめる
@@ -122,6 +123,107 @@ Console.WriteLine("--- 使用中");
     s.Dispose();
     using var s3 = new EditSession(TiffFile.Open(busy));
     Check(s3.File.Pages.Count == 1, "元のファイルは壊れていない");
+}
+
+// 8bit×4（RGB＋透明度）LZW：編集でき、保存しても 8bit×4・LZW のまま
+Console.WriteLine("--- 8bit×4（RGB＋α）");
+{
+    string rgba = Path.Combine(outDir, "rgba_lzw.tif");
+    MakeRgba(rgba, 1654, 2339, 200);
+    using var s = new EditSession(TiffFile.Open(rgba));
+    var p0 = s.File.Pages[0];
+    Check(s.Editable && p0.Kind == PixelKind.Rgb8 && p0.ExtraSamples == 1, $"編集できる: {p0.ColorLabel} 追加の値={p0.ExtraSamples}");
+    var b = s.LoadPage(0);
+    Check(b.IsDark(Px(30, 200) + 2, Px(30, 200) + 1), "表の線が読める");
+    Check(!b.IsDark(5, 5) && b.Data[0] == 255, "透明な部分は白として読む");
+    var rec = s.History.Begin("x"); var rr = new PixelRect(0, 0, 150, 150); rec.Touch(0, b, rr); b.FillWhite(rr); s.History.Commit(rec); s.MarkCurrentChanged();
+    Saver.Save(s, rgba, new SaveOptions(), null, default);
+    var p = s.File.Pages[0];
+    Check(p.SamplesPerPixel == 4 && p.BitsPerSample == 8 && p.Compression == Compression.LZW && p.Kind == PixelKind.Rgb8, $"保存後も 8bit×{p.SamplesPerPixel}・{p.CompressionLabel}");
+    var b2 = s.File.Decode(0);
+    Check(b2.IsDark(Px(30, 200) + 2, Px(30, 200) + 1) && !b2.IsDark(100, 100), "保存後の画素が正しい");
+}
+
+// 古い形式のJPEG（6）：編集でき、保存は新しい形式のJPEG（またはLZW）
+foreach (bool color in new[] { true, false })
+{
+    Console.WriteLine($"--- 古い形式のJPEG（{(color ? "カラー" : "グレー")}）");
+    string oj = Path.Combine(outDir, color ? "ojpeg_color.tif" : "ojpeg_gray.tif");
+    MakeOldJpeg(oj, 1248, 1760, 150, color, outDir);
+    foreach (bool asLzw in new[] { true, false })
+    {
+        string work = Path.Combine(outDir, $"saved_ojpeg_{color}_{asLzw}.tif");
+        File.Copy(oj, work, true);
+        using var s = new EditSession(TiffFile.Open(work));
+        var p0 = s.File.Pages[0];
+        Check(p0.Compression == Compression.OJPEG && s.Editable, $"編集できる: {p0.ColorLabel} {p0.CompressionLabel} 理由={s.File.UnsupportedReason}");
+        var b = s.LoadPage(0);
+        Check(b.Kind == (color ? PixelKind.Rgb8 : PixelKind.Gray8), $"種類 {b.Kind}");
+        int lx = Px(30, 150) + 1, ly = Px(30, 150) + 1;
+        Check(b.IsDark(lx, ly) && !b.IsDark(Px(100, 150), Px(20, 150)), "線と白地が読める");
+        b.FillWhite(new PixelRect(0, 0, 100, 100)); s.MarkCurrentChanged();
+        Saver.Save(s, work, new SaveOptions { JpegAsLzw = asLzw }, null, default);
+        var p = s.File.Pages[0];
+        Check(p.Compression == (asLzw ? Compression.LZW : Compression.JPEG) && p.Kind == b.Kind, $"保存後 {p.CompressionLabel}（{(int)p.Compression}）{p.ColorLabel}");
+        var b2 = s.File.Decode(0);
+        Check(b2.IsDark(lx, ly) && !b2.IsDark(50, 50), "保存後の画素が正しい");
+    }
+}
+
+// 書き込み：白黒に色を描くとカラーになり、元に戻すと白黒に戻る。他のページは白黒のまま
+Console.WriteLine("--- 書き込み（白黒→カラー）");
+{
+    string src = Path.Combine(outDir, "draw_g4.tif");
+    File.Copy(g4, src, true);
+    using var s = new EditSession(TiffFile.Open(src));
+    var b = s.LoadPage(0);
+    int tx = Px(30, 400) + 2, ty = Px(75, 400) + 2;           // 文字の代わりの四角の中（黒）
+    Check(b.IsDark(tx, ty), "下に黒い文字がある");
+    var rec = s.History.Begin("ペン");
+    s.ConvertCurrentToRgb(rec);
+    var cur = s.Current!;
+    Check(cur.Kind == PixelKind.Rgb8 && s.KindOf(0) == PixelKind.Rgb8 && s.KindChanged(0), "カラーになった");
+    var area = new PixelRect(tx - 100, ty - 10, 600, 80);
+    var cover = new byte[area.Width * area.Height]; Array.Fill(cover, (byte)255);
+    rec.Touch(0, cur, area);
+    cur.Blend(area, cover, 255, 214, 0, multiply: true);       // 黄色の半透明ペン
+    s.History.Commit(rec);
+    s.MarkCurrentChanged();
+    int wi = (ty * cur.Width + tx - 50) * 3;                   // 白かった所
+    Check(cur.Data[wi] == 255 && cur.Data[wi + 1] == 214 && cur.Data[wi + 2] == 0, "白地は黄色になる");
+    Check(cur.IsDark(tx, ty), "下の文字は黒いまま見える");
+    // 不透明な四角（赤）
+    var rec2 = s.History.Begin("四角");
+    var r2 = new PixelRect(10, 10, 50, 50); var c2 = new byte[2500]; Array.Fill(c2, (byte)255);
+    rec2.Touch(0, cur, r2); cur.Blend(r2, c2, 220, 38, 38, multiply: false); s.History.Commit(rec2);
+    Check(cur.Data[(20 * cur.Width + 20) * 3] == 220, "四角は不透明");
+    // 別ページへ移って戻る（一時ファイルでもカラーのまま）
+    s.LoadPage(1); s.LoadPage(0);
+    Check(s.Current!.Kind == PixelKind.Rgb8 && s.Current.Data[wi + 1] == 214, "ページを移ってもカラーのまま");
+    // 元に戻す ×2 → 白黒に戻る、やり直し ×2 → カラー
+    s.ApplyHistory(false); s.ApplyHistory(false);
+    Check(s.Current!.Kind == PixelKind.Bilevel && !s.KindChanged(0) && s.Current.IsDark(tx, ty) && !s.Current.IsDark(tx - 50, ty), "元に戻すと白黒に戻る");
+    s.ApplyHistory(true); s.ApplyHistory(true);
+    Check(s.Current!.Kind == PixelKind.Rgb8 && s.Current.Data[wi + 1] == 214 && s.Current.Data[(20 * cur.Width + 20) * 3] == 220, "やり直すとカラーに戻る");
+    // 白黒に黒で描くのは白黒のまま
+    Check(!PageBuffer.NeedsColor(PixelKind.Bilevel, 0, 0, 0) && PageBuffer.NeedsColor(PixelKind.Bilevel, 255, 214, 0), "黒は白黒のまま描ける");
+    Saver.Save(s, src, new SaveOptions(), null, default);
+    var p0 = s.File.Pages[0]; var p1 = s.File.Pages[1];
+    Check(p0.Kind == PixelKind.Rgb8 && p0.Compression == Compression.LZW, $"描いたページはカラー（{p0.ColorLabel}・{p0.CompressionLabel}）");
+    Check(p1.Kind == PixelKind.Bilevel && p1.Compression == Compression.CCITTFAX4, $"他のページは白黒のまま（{p1.ColorLabel}・{p1.CompressionLabel}）");
+    var b3 = s.File.Decode(0);
+    Check(b3.IsDark(tx, ty) && b3.Data[wi + 1] == 214, "保存後も黄色の下に文字が見える");
+}
+
+// グレーの元に戻す（白黒→カラーを含まない従来の動き）も確かめる
+Console.WriteLine("--- グレーに灰色・黒で描く");
+{
+    using var s = new EditSession(TiffFile.Open(gray));
+    var b = s.LoadPage(0);
+    Check(!PageBuffer.NeedsColor(PixelKind.Gray8, 80, 80, 80) && PageBuffer.NeedsColor(PixelKind.Gray8, 255, 0, 0), "灰色はグレーのまま、赤はカラー");
+    var r = new PixelRect(0, 0, 10, 10); var c = new byte[100]; Array.Fill(c, (byte)128);
+    b.Blend(r, c, 0, 0, 0, multiply: false);
+    Check(b.Data[0] > 100 && b.Data[0] < 160, $"半分の濃さで重なる（{b.Data[0]}）");
 }
 
 Console.WriteLine(failures == 0 ? "すべてOK" : $"{failures}件 NG");
@@ -258,6 +360,94 @@ static void MakePalette(string path)
     var line = new byte[w];
     for (int y = 0; y < h; y++) { for (int x = 0; x < w; x++) line[x] = (byte)x; t.WriteScanline(line, y); }
     t.WriteDirectory();
+}
+
+static int Px(double mm, double dpi) => (int)(mm / 25.4 * dpi);
+
+static void MakeRgba(string path, int w, int h, float dpi)
+{
+    var px = PageImage(w, h, dpi, dpi, false, 0);
+    using var t = Tiff.Open(path, "w");
+    t.SetField(TiffTag.IMAGEWIDTH, w); t.SetField(TiffTag.IMAGELENGTH, h);
+    t.SetField(TiffTag.BITSPERSAMPLE, 8); t.SetField(TiffTag.SAMPLESPERPIXEL, 4);
+    t.SetField(TiffTag.PHOTOMETRIC, Photometric.RGB); t.SetField(TiffTag.COMPRESSION, Compression.LZW);
+    t.SetField(TiffTag.PREDICTOR, Predictor.HORIZONTAL);
+    t.SetField(TiffTag.EXTRASAMPLES, 1, new short[] { 2 });
+    t.SetField(TiffTag.PLANARCONFIG, PlanarConfig.CONTIG);
+    t.SetField(TiffTag.XRESOLUTION, dpi); t.SetField(TiffTag.YRESOLUTION, dpi); t.SetField(TiffTag.RESOLUTIONUNIT, ResUnit.INCH);
+    t.SetField(TiffTag.ROWSPERSTRIP, 32);
+    var line = new byte[w * 4];
+    for (int y = 0; y < h; y++)
+    {
+        for (int x = 0; x < w; x++)
+        {
+            bool dark = px[y * w + x] < 128;
+            int o = x * 4;
+            line[o] = dark ? (byte)10 : (byte)0; line[o + 1] = dark ? (byte)10 : (byte)0; line[o + 2] = dark ? (byte)10 : (byte)0;
+            line[o + 3] = dark ? (byte)255 : (byte)0;   // 白地は透明（黒い色の値でも、白として扱われるべき）
+        }
+        t.WriteScanline(line, y);
+    }
+    t.WriteDirectory();
+}
+
+/// <summary>
+/// 古い形式のJPEG（圧縮6）のTIFを作る。LibTiff では書けないため、Windows のJPEG作成機能で作った
+/// JPEGを、JPEGInterchangeFormat 付きのTIFとして自分で組み立てる。
+/// </summary>
+static void MakeOldJpeg(string path, int w, int h, float dpi, bool color, string workDir)
+{
+    var px = PageImage(w, h, dpi, dpi, false, 0);
+    int bpp = color ? 3 : 1;
+    var data = new byte[w * h * bpp];
+    for (int i = 0; i < w * h; i++)
+    {
+        byte v = px[i] < 128 ? (byte)20 : (byte)250;
+        if (color) { data[i * 3] = v; data[i * 3 + 1] = v; data[i * 3 + 2] = (byte)Math.Min(255, v + 5); }
+        else data[i] = v;
+    }
+    var src = System.Windows.Media.Imaging.BitmapSource.Create(w, h, dpi, dpi,
+        color ? System.Windows.Media.PixelFormats.Rgb24 : System.Windows.Media.PixelFormats.Gray8, null, data, w * bpp);
+    var enc = new System.Windows.Media.Imaging.JpegBitmapEncoder { QualityLevel = 90 };
+    enc.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(src));
+    using var ms = new MemoryStream();
+    enc.Save(ms);
+    var jpg = ms.ToArray();
+    if (jpg.Length < 4 || jpg[0] != 0xFF || jpg[1] != 0xD8) throw new InvalidDataException("JPEGを作れませんでした。");
+
+    var entries = new List<(ushort tag, ushort type, uint count, byte[] value)>();
+    byte[] U16(params ushort[] v) => v.SelectMany(BitConverter.GetBytes).ToArray();
+    byte[] U32(params uint[] v) => v.SelectMany(BitConverter.GetBytes).ToArray();
+    // 値の場所は後で決める（jpeg と有理数は末尾に置く）
+    int nTags = 16;
+    int ifdSize = 2 + nTags * 12 + 4;
+    uint dataStart = (uint)(8 + ifdSize);
+    uint bpsOff = dataStart, xresOff = bpsOff + 8, yresOff = xresOff + 8, jpgOff = yresOff + 8;
+    entries.Add((256, 4, 1, U32((uint)w)));
+    entries.Add((257, 4, 1, U32((uint)h)));
+    entries.Add(color ? ((ushort)258, (ushort)3, 3u, U32(bpsOff)) : ((ushort)258, (ushort)3, 1u, U16(8, 0)));
+    entries.Add((259, 3, 1, U16(6, 0)));
+    entries.Add((262, 3, 1, U16(color ? (ushort)6 : (ushort)1, 0)));
+    entries.Add((273, 4, 1, U32(jpgOff)));
+    entries.Add((277, 3, 1, U16(color ? (ushort)3 : (ushort)1, 0)));
+    entries.Add((278, 4, 1, U32((uint)h)));
+    entries.Add((279, 4, 1, U32((uint)jpg.Length)));
+    entries.Add((282, 5, 1, U32(xresOff)));
+    entries.Add((283, 5, 1, U32(yresOff)));
+    entries.Add((284, 3, 1, U16(1, 0)));
+    entries.Add((296, 3, 1, U16(2, 0)));
+    entries.Add((513, 4, 1, U32(jpgOff)));
+    entries.Add((514, 4, 1, U32((uint)jpg.Length)));
+    entries.Add(color ? ((ushort)530, (ushort)3, 2u, U16(2, 2)) : ((ushort)531, (ushort)3, 1u, U16(1, 0)));
+    using var fs = new FileStream(path, FileMode.Create);
+    using var bw = new BinaryWriter(fs);
+    bw.Write((byte)'I'); bw.Write((byte)'I'); bw.Write((ushort)42); bw.Write(8u);
+    bw.Write((ushort)entries.Count);
+    foreach (var (tag, type, count, value) in entries) { bw.Write(tag); bw.Write(type); bw.Write(count); bw.Write(value); }
+    bw.Write(0u);
+    bw.Write(U16(8, 8, 8, 0));
+    bw.Write(U32((uint)(dpi * 100), 100)); bw.Write(U32((uint)(dpi * 100), 100));
+    bw.Write(jpg);
 }
 
 sealed class TiffFileCount

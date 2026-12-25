@@ -78,6 +78,83 @@ public sealed class PageBuffer
         for (int y = 0; y < r.Height; y++)
             Buffer.BlockCopy(src, y * rowBytes, Data, (r.Y + y) * Stride + r.X * Bpp, rowBytes);
     }
+
+    // ---------------------------------------------------------------- 書き込み（ペン・四角・文字）
+
+    static int Luma(byte r, byte g, byte b) => (r * 299 + g * 587 + b * 114 + 500) / 1000;
+
+    /// <summary>この色を描くと、ページをカラーにする必要があるか（白黒に黒、グレーに灰色はそのまま描ける）。</summary>
+    public static bool NeedsColor(PixelKind kind, byte r, byte g, byte b) => kind switch
+    {
+        PixelKind.Bilevel => r != 0 || g != 0 || b != 0,
+        PixelKind.Gray8 => r != g || g != b,
+        _ => false,
+    };
+
+    /// <summary>
+    /// 色を重ねる。cover は r の範囲の濃さ（0〜255、1画素1バイト）。
+    /// multiply=true は半透明のペン（乗算：下の文字が見えたまま）、false は不透明（四角・文字）。
+    /// </summary>
+    public void Blend(PixelRect r, byte[] cover, byte cr, byte cg, byte cb, bool multiply)
+    {
+        var clip = r.Intersect(Bounds);
+        if (clip.IsEmpty) return;
+        int lum = Luma(cr, cg, cb);
+        Span<int> col = stackalloc int[3];
+        if (Bpp == 3) { col[0] = cr; col[1] = cg; col[2] = cb; } else col[0] = lum;
+        int bpp = Bpp;
+        for (int y = clip.Y; y < clip.Bottom; y++)
+        {
+            int ci = (y - r.Y) * r.Width + (clip.X - r.X);
+            int di = y * Stride + clip.X * bpp;
+            for (int x = clip.X; x < clip.Right; x++, ci++, di += bpp)
+            {
+                int a = cover[ci];
+                if (a == 0) continue;
+                if (Kind == PixelKind.Bilevel)
+                {
+                    if (a < 128) continue;
+                    int v = multiply ? Data[di] * lum / 255 : lum;
+                    Data[di] = v < 128 ? (byte)0 : (byte)255;
+                    continue;
+                }
+                for (int c = 0; c < bpp; c++)
+                {
+                    int d = Data[di + c];
+                    int target = multiply ? d * col[c] / 255 : col[c];
+                    Data[di + c] = (byte)(d + ((target - d) * a + (target > d ? 127 : -127)) / 255);
+                }
+            }
+        }
+    }
+
+    /// <summary>カラー（RGB）に変えた新しいバッファ。見た目は変わらない。</summary>
+    public PageBuffer ToRgb()
+    {
+        if (Kind == PixelKind.Rgb8) return this;
+        var nb = new PageBuffer(Width, Height, PixelKind.Rgb8);
+        var s = Data; var d = nb.Data;
+        Parallel.For(0, Height, y =>
+        {
+            int i = y * Width, o = y * Width * 3;
+            for (int x = 0; x < Width; x++, i++, o += 3) { byte v = s[i]; d[o] = v; d[o + 1] = v; d[o + 2] = v; }
+        });
+        return nb;
+    }
+
+    /// <summary>グレーにした新しいバッファ（古い形式のJPEGのグレーを読むとき用）。</summary>
+    public PageBuffer ToGray()
+    {
+        if (Bpp == 1) return this;
+        var nb = new PageBuffer(Width, Height, PixelKind.Gray8);
+        var s = Data; var d = nb.Data;
+        Parallel.For(0, Height, y =>
+        {
+            int i = y * Width * 3, o = y * Width;
+            for (int x = 0; x < Width; x++, i += 3, o++) d[o] = (byte)Luma(s[i], s[i + 1], s[i + 2]);
+        });
+        return nb;
+    }
 }
 
 public readonly record struct PixelRect(int X, int Y, int Width, int Height)

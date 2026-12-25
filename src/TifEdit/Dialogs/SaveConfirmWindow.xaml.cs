@@ -53,6 +53,26 @@ public partial class SaveConfirmWindow : Window
         }
 
         JpegPanel.Visibility = file.IsJpeg ? Visibility.Visible : Visibility.Collapsed;
+        if (file.HasOldJpeg)
+        {
+            JpegTitle.Text = "保存の形式（このファイルは古い形式のJPEG圧縮です）";
+            JpegNote.Visibility = Visibility.Visible;
+        }
+
+        // 色を描いて、白黒・グレーからカラーになるページ
+        var kindPages = s.KindChangedPages.ToList();
+        if (kindPages.Count > 0)
+        {
+            var parts = kindPages.Take(8).Select(i =>
+            {
+                var p = file.Pages[i];
+                var f = TiffFile.PlanOutput(p, s.KindOf(i)!.Value, new SaveOptions { JpegAsLzw = true });
+                string comp = f.Compression != p.Compression ? $"、{p.CompressionLabel}→{TiffFile.CompressionName(f.Compression)}" : "";
+                return $"{i + 1}ページ目（{p.ColorLabel}→カラー{comp}）";
+            });
+            KindText.Text = string.Join("・", parts) + (kindPages.Count > 8 ? "…" : "") + "\n色をつけたため、カラーで保存します。ファイルは大きくなります。";
+            KindLabel.Visibility = KindText.Visibility = Visibility.Visible;
+        }
     }
 
     static string Shorten(string s) => s.Length > 24 ? s[..24] + "…" : s;

@@ -18,9 +18,35 @@ public sealed class EditSession : IDisposable
     public bool HasChanges => ChangedPages.Count > 0;
     public bool Editable => File.Editable;
 
+    /// <summary>種類を変えたページ（白黒→カラーなど）。保存するまでの間だけ。</summary>
+    readonly Dictionary<int, PixelKind> _kinds = new();
+
     public EditSession(TiffFile file) => File = file;
 
     public PageInfo CurrentInfo => File.Pages[CurrentIndex];
+
+    /// <summary>今の（編集後の）画素の種類。</summary>
+    public PixelKind? KindOf(int index) => _kinds.TryGetValue(index, out var k) ? k : File.Pages[index].Kind;
+    public bool KindChanged(int index) => _kinds.ContainsKey(index);
+    public IEnumerable<int> KindChangedPages => _kinds.Keys.OrderBy(i => i);
+
+    /// <summary>ページのバッファを置き換える（種類が変わるとき）。</summary>
+    void SetBuffer(int index, PageBuffer buf, Dictionary<int, PageBuffer>? loaded = null)
+    {
+        if (buf.Kind == File.Pages[index].Kind) _kinds.Remove(index); else _kinds[index] = buf.Kind;
+        if (loaded != null) loaded[index] = buf;
+        if (index == CurrentIndex) Current = buf;
+    }
+
+    /// <summary>表示中のページをカラーにする（色を描く前に）。rec に元の画素を記録する。</summary>
+    public void ConvertCurrentToRgb(UndoManager.Recorder rec)
+    {
+        var old = Current!;
+        if (old.Kind == PixelKind.Rgb8) return;
+        rec.Swapped(CurrentIndex, old);
+        SetBuffer(CurrentIndex, old.ToRgb());
+        MarkCurrentChanged();
+    }
 
     /// <summary>ページを表示用に読み込む（重いので UI スレッド以外から呼ぶ）。</summary>
     public PageBuffer LoadPage(int index, CancellationToken ct = default)
@@ -38,7 +64,7 @@ public sealed class EditSession : IDisposable
     {
         if (index == CurrentIndex && Current != null) return Current;
         var p = File.Pages[index];
-        if (_temp.Has(index)) return _temp.Get(index, p.Width, p.Height, p.Kind!.Value);
+        if (_temp.Has(index)) return _temp.Get(index, p.Width, p.Height, KindOf(index)!.Value);
         return File.Decode(index, ct);
     }
 
@@ -81,7 +107,8 @@ public sealed class EditSession : IDisposable
             if (!loaded.TryGetValue(i, out var b)) loaded[i] = b = ReadPage(i);
             return b;
         }
-        var changed = redo ? History.Redo(Get) : History.Undo(Get);
+        void Replace(int i, PageBuffer b) => SetBuffer(i, b, loaded);
+        var changed = redo ? History.Redo(Get, Replace) : History.Undo(Get, Replace);
         foreach (var (i, b) in loaded)
         {
             if (i == CurrentIndex) MarkCurrentChanged();
@@ -97,6 +124,7 @@ public sealed class EditSession : IDisposable
     public void AfterSaved()
     {
         _temp.Clear();
+        _kinds.Clear();
         ChangedPages.Clear();
         History.Clear();
         _currentDirtySinceLoad = false;

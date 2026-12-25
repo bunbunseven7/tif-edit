@@ -27,7 +27,8 @@ public sealed class PageItem : INotifyPropertyChanged
 
 public partial class MainWindow : Window
 {
-    enum Tool { Eraser, Range, Auto }
+    enum Tool { Eraser, Range, Auto, Text, Rect, Pen }
+    static bool IsDrawTool(Tool t) => t is Tool.Text or Tool.Rect or Tool.Pen;
 
     EditSession? _s;
     WriteableBitmap? _bmp;
@@ -57,12 +58,28 @@ public partial class MainWindow : Window
     readonly Dictionary<int, HashSet<int>> _excluded = new();
     CancellationTokenSource? _autoCts;
 
+    // 書き込む道具（色・太さは道具ごとに覚える）
+    readonly Dictionary<Tool, Color> _inkColor = new()
+    {
+        [Tool.Pen] = Color.FromRgb(0xFF, 0xD4, 0x00),
+        [Tool.Rect] = Color.FromRgb(0xDC, 0x26, 0x26),
+        [Tool.Text] = Color.FromRgb(0x1D, 0x4E, 0xD8),
+    };
+    readonly Dictionary<Tool, double> _inkWidth = new() { [Tool.Pen] = 4, [Tool.Rect] = 1 };
+    Color? _customColor;
+    bool _syncing;
+    List<Point>? _stroke;
+    TextBox? _textBox;
+    Point _textOrigin;
+
     public MainWindow()
     {
         InitializeComponent();
         PageList.ItemsSource = _pages;
         VersionText.Text = $"バージョン {AppPaths.ShortVersion}";
+        BuildPalette();
         EraserSize_ValueChanged(this, null!);
+        TextSize_ValueChanged(this, null!);
         UpdateUi();
         Loaded += async (_, _) => await CheckUpdateAsync();
     }
@@ -126,6 +143,7 @@ public partial class MainWindow : Window
     void CloseSession()
     {
         _thumbCts?.Cancel();
+        CancelText();
         ExitAuto(apply: false);
         _s?.Dispose();
         _s = null;
@@ -138,6 +156,7 @@ public partial class MainWindow : Window
     /// <summary>未保存の変更があれば確認する。続けてよいなら true。</summary>
     async Task<bool> ConfirmDiscardAsync()
     {
+        CommitText();
         if (_s == null || !_s.HasChanges) return true;
         int r = MessageDialog.ShowCore(this, "TIF編集", "変更が保存されていません",
             "保存しないと、消した内容はファイルに反映されません。", new[] { "保存しない", "キャンセル", "保存する" }, 2, 1);
@@ -150,6 +169,7 @@ public partial class MainWindow : Window
     {
         if (_closingAfterSave) { CloseSession(); return; }
         if (_busy) { e.Cancel = true; return; }
+        CommitText();
         if (_s != null && _s.HasChanges)
         {
             e.Cancel = true;
@@ -185,6 +205,7 @@ public partial class MainWindow : Window
     {
         if (_s == null || _busy || !_s.Editable) return false;
         if (_auto) ExitAuto(apply: false);
+        CommitText();
         var dlg = new SaveConfirmWindow(_s, null) { Owner = this };
         if (dlg.ShowDialog() != true) return false;
         if (dlg.Choice == SaveChoice.SaveAs) return await SaveAsFlowAsync();
@@ -195,6 +216,7 @@ public partial class MainWindow : Window
     {
         if (_s == null || _busy || !_s.Editable) return false;
         if (_auto) ExitAuto(apply: false);
+        CommitText();
         var cur = _s.File.Path;
         var sfd = new SaveFileDialog
         {
@@ -254,6 +276,7 @@ public partial class MainWindow : Window
     {
         if (_s == null || _busy) return;
         if (_auto) ExitAuto(apply: false);
+        CommitText();
         var w = new PrintWindow(_s, _s.CurrentIndex) { Owner = this };
         w.ShowDialog();
     }
@@ -263,6 +286,7 @@ public partial class MainWindow : Window
     async Task ShowPageAsync(int index)
     {
         if (_s == null) return;
+        CommitText();
         var s = _s;
         SetBusy("読み込んでいます…");
         try
@@ -387,6 +411,7 @@ public partial class MainWindow : Window
             RenderOptions.SetBitmapScalingMode(PageImage, BitmapScalingMode.NearestNeighbor);
         }
         Overlay.InvalidateVisual();
+        PositionText();
     }
 
     WriteableBitmap? _display;
@@ -396,6 +421,15 @@ public partial class MainWindow : Window
     {
         var buf = _s?.Current;
         if (buf == null) return;
+        var fmt = Imaging.FormatOf(buf);
+        if ((_bmp != null && _bmp.Format != fmt) || (_display != null && _display.Format != fmt))
+        {
+            // 白黒⇔カラーが変わった（元に戻す・やり直し）
+            _bmp = null;
+            _display = null;
+            ApplyZoom();
+            return;
+        }
         if (_bmp != null) Imaging.Update(_bmp, buf, area);
         if (_display != null)
         {
@@ -453,7 +487,9 @@ public partial class MainWindow : Window
     void Tool_Checked(object sender, RoutedEventArgs e)
     {
         if (!IsLoaded) return;
-        var t = sender == ToolEraser ? Tool.Eraser : sender == ToolAuto ? Tool.Auto : Tool.Range;
+        CommitText();
+        var t = sender == ToolEraser ? Tool.Eraser : sender == ToolAuto ? Tool.Auto : sender == ToolText ? Tool.Text
+              : sender == ToolRect ? Tool.Rect : sender == ToolPen ? Tool.Pen : Tool.Range;
         if (t == Tool.Auto)
         {
             if (_s == null || !_s.Editable) { RestoreToolRadio(); return; }
@@ -471,8 +507,17 @@ public partial class MainWindow : Window
     void RestoreToolRadio()
     {
         _tool = _toolBeforeAuto;
-        (_tool == Tool.Eraser ? ToolEraser : ToolRange).IsChecked = true;
+        RadioOf(_tool).IsChecked = true;
     }
+
+    RadioButton RadioOf(Tool t) => t switch
+    {
+        Tool.Eraser => ToolEraser,
+        Tool.Text => ToolText,
+        Tool.Rect => ToolRect,
+        Tool.Pen => ToolPen,
+        _ => ToolRange,
+    };
 
     void EraserSize_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
@@ -532,6 +577,35 @@ public partial class MainWindow : Window
         {
             BeginDrag(px);
         }
+        else if (_tool == Tool.Pen)
+        {
+            _stroke = new List<Point> { px };
+            SetInkPreview();
+            Overlay.Stroke = _stroke;
+            Overlay.InvalidateVisual();
+            BeginDrag(px);
+        }
+        else if (_tool == Tool.Rect)
+        {
+            SetInkPreview();
+            Overlay.Shape = (px, px);
+            Overlay.ShapeFill = RectFill.IsChecked == true;
+            BeginDrag(px);
+        }
+        else if (_tool == Tool.Text)
+        {
+            // 入力中なら、外をクリックしたので確定する
+            if (_textBox != null) { CommitText(); return; }
+            BeginText(px);
+            e.Handled = true;
+        }
+    }
+
+    void SetInkPreview()
+    {
+        var p = _s!.CurrentInfo;
+        Overlay.InkColor = _inkColor[_tool];
+        Overlay.InkWidthPx = Ink.MmToPx(p, _inkWidth.GetValueOrDefault(_tool, 1));
     }
 
     void BeginDrag(Point px)
@@ -558,6 +632,24 @@ public partial class MainWindow : Window
                 EraseAt(_lastErasePx, px);
                 _lastErasePx = px;
             }
+            Overlay.InvalidateVisual();
+        }
+        else if (_dragging && _tool == Tool.Pen && _stroke != null && !_auto)
+        {
+            if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift))
+                _stroke = new List<Point> { _stroke[0], px };   // Shift で直線
+            else
+            {
+                var last = _stroke[^1];
+                double dx = (px.X - last.X) * Overlay.Sx, dy = (px.Y - last.Y) * Overlay.Sy;
+                if (dx * dx + dy * dy >= 1) _stroke.Add(px);
+            }
+            Overlay.Stroke = _stroke;
+            Overlay.InvalidateVisual();
+        }
+        else if (_dragging && _tool == Tool.Rect && Overlay.Shape is { } sh && !_auto)
+        {
+            Overlay.Shape = (sh.a, px);
             Overlay.InvalidateVisual();
         }
         else if (_dragging && (_tool == Tool.Range || _auto))
@@ -592,6 +684,34 @@ public partial class MainWindow : Window
             _s!.History.Commit(_eraseRec);
             if (_eraseRec.HasChanges) AfterCurrentEdited();
             _eraseRec = null;
+            return;
+        }
+        if (_stroke != null)
+        {
+            var pts = _stroke;
+            _stroke = null;
+            Overlay.Stroke = null;
+            Overlay.InvalidateVisual();
+            var (bounds, draw) = Ink.Stroke(_s!.CurrentInfo, pts, _inkWidth[Tool.Pen]);
+            ApplyDraw("ペン", _inkColor[Tool.Pen], (bounds, draw, true));
+            return;
+        }
+        if (Overlay.Shape is { } sh)
+        {
+            Overlay.Shape = null;
+            Overlay.InvalidateVisual();
+            double w = Math.Abs(sh.b.X - sh.a.X) * Overlay.Sx, h = Math.Abs(sh.b.Y - sh.a.Y) * Overlay.Sy;
+            if (w < 3 && h < 3) return;   // クリックしただけ
+            var p = _s!.CurrentInfo;
+            var parts = new List<(Rect, Action<DrawingContext>, bool)>();
+            if (RectFill.IsChecked == true)
+            {
+                var (fb, fd) = Ink.RectShape(p, sh.a, sh.b, 0, fillOnly: true);
+                parts.Add((fb, fd, true));
+            }
+            var (ob, od) = Ink.RectShape(p, sh.a, sh.b, _inkWidth[Tool.Rect], fillOnly: false);
+            parts.Add((ob, od, false));
+            ApplyDraw("四角", _inkColor[Tool.Rect], parts.ToArray());
             return;
         }
         if (_selection is { } sel && (sel.Width < 3 || sel.Height < 3)) { _selection = null; Overlay.Selection = null; Overlay.InvalidateVisual(); }
@@ -672,6 +792,227 @@ public partial class MainWindow : Window
         _ = RefreshThumbAsync(_s.CurrentIndex);
     }
 
+    // ================================================================ 書き込む道具（ペン・四角・文字）
+
+    /// <summary>
+    /// 形を画素に描き込む（1回の「元に戻す」で戻る）。白黒・グレーのページに色を描くときは、先にカラーにする。
+    /// multiply=true は半透明（下の文字が見えたまま）。
+    /// </summary>
+    void ApplyDraw(string label, Color c, params (Rect bounds, Action<DrawingContext> draw, bool multiply)[] parts)
+    {
+        if (!CanEdit || parts.All(x => x.bounds.IsEmpty)) return;
+        var s = _s!;
+        var rec = s.History.Begin(label);
+        bool converted = false;
+        try
+        {
+            if (PageBuffer.NeedsColor(s.Current!.Kind, c.R, c.G, c.B))
+            {
+                var from = s.CurrentInfo.ColorLabel;
+                s.ConvertCurrentToRgb(rec);
+                converted = true;
+                Log.Info($"{label}: {s.CurrentIndex + 1}ページ目を {from}→カラー");
+            }
+            var buf = s.Current!;
+            var area = default(PixelRect);
+            foreach (var (bounds, draw, multiply) in parts)
+                if (!bounds.IsEmpty) area = area.Union(Ink.Paint(buf, s.CurrentIndex, rec, bounds, draw, c, multiply));
+            s.History.Commit(rec);
+            if (converted) { _bmp = null; _display = null; ApplyZoom(); }
+            else if (!area.IsEmpty) UpdateView(area);
+        }
+        catch (Exception ex)
+        {
+            s.History.Commit(rec);
+            Log.Error(label + "でエラー", ex);
+            _bmp = null; _display = null; ApplyZoom();
+            MessageDialog.Show(this, label, "描き込めませんでした", "「元に戻す」で、描く前に戻せます。\n" + ex.Message, "OK");
+        }
+        if (rec.HasChanges) AfterCurrentEdited();
+    }
+
+    void BeginText(Point px)
+    {
+        var tb = new TextBox
+        {
+            Style = (Style)FindResource("InlineTextBox"),
+            MinWidth = 24,
+            FontFamily = Ink.DocFont,
+            ToolTip = "入力欄の外をクリックするか Ctrl+Enter で確定、Esc で取り消し",
+        };
+        _textBox = tb;
+        _textOrigin = px;
+        TextLayer.Children.Add(tb);
+        PositionText();
+        Dispatcher.BeginInvoke(() => { tb.Focus(); Keyboard.Focus(tb); }, System.Windows.Threading.DispatcherPriority.Input);
+        UpdateUi();
+    }
+
+    /// <summary>入力欄を、仕上がりと同じ位置・大きさ・色にする。</summary>
+    void PositionText()
+    {
+        if (_textBox == null || _s?.Current == null) return;
+        var p = _s.CurrentInfo;
+        double sx = PageSurface.Width / p.Width, sy = PageSurface.Height / p.Height;
+        if (double.IsNaN(sx) || double.IsNaN(sy)) return;
+        _textBox.FontSize = Math.Max(1, Ink.PtToPx(p, TextSize.Value) * sy);
+        _textBox.FontWeight = TextBold.IsChecked == true ? FontWeights.Bold : FontWeights.Normal;
+        var c = _inkColor[Tool.Text];
+        _textBox.Foreground = new SolidColorBrush(c);
+        _textBox.CaretBrush = new SolidColorBrush(c);
+        // 入力欄の中の、1文字目の位置（行の左上）を仕上がりの位置に合わせる
+        _textBox.UpdateLayout();
+        var first = _textBox.GetRectFromCharacterIndex(0);
+        double ox = first.IsEmpty || double.IsInfinity(first.X) ? 2 : first.X;
+        double oy = first.IsEmpty || double.IsInfinity(first.Y) ? 0 : first.Y;
+        Canvas.SetLeft(_textBox, _textOrigin.X * sx - ox);
+        Canvas.SetTop(_textBox, _textOrigin.Y * sy - oy);
+    }
+
+    /// <summary>入力中の文字を画像に描き込む。</summary>
+    void CommitText()
+    {
+        if (_textBox == null) return;
+        var text = _textBox.Text.Replace("\r\n", "\n").Replace('\r', '\n').TrimEnd();
+        CancelText();
+        if (string.IsNullOrWhiteSpace(text) || !CanEdit) return;
+        var p = _s!.CurrentInfo;
+        var (bounds, draw) = Ink.Text(p, text, _textOrigin, TextSize.Value, TextBold.IsChecked == true);
+        ApplyDraw("文字入れ", _inkColor[Tool.Text], (bounds, draw, false));
+    }
+
+    void CancelText()
+    {
+        if (_textBox == null) return;
+        _textBox = null;
+        TextLayer.Children.Clear();
+        UpdateUi();
+    }
+
+    static readonly int[] PaletteHues = { 0, 25, 48, 95, 150, 195, 225, 270, 320 };
+
+    /// <summary>「その他の色」の一覧を作る。</summary>
+    void BuildPalette()
+    {
+        var colors = new List<Color>();
+        foreach (double l in new[] { 0.85, 0.7, 0.55, 0.42, 0.3 })
+            foreach (int h in PaletteHues.Take(8))
+                colors.Add(FromHsl(h, 0.85, l));
+        foreach (int g in new[] { 0, 0x33, 0x55, 0x77, 0x99, 0xBB, 0xDD, 0xFF })
+            colors.Add(Color.FromRgb((byte)g, (byte)g, (byte)g));
+        foreach (var c in colors)
+        {
+            var b = new Button { Style = (Style)FindResource("PaletteCell"), Background = new SolidColorBrush(c), Tag = c, ToolTip = $"#{c.R:X2}{c.G:X2}{c.B:X2}" };
+            b.Click += (_, _) =>
+            {
+                _customColor = (Color)b.Tag;
+                PalettePopup.IsOpen = false;
+                SetInkColor(_customColor.Value);
+            };
+            PaletteGrid.Children.Add(b);
+        }
+    }
+
+    static Color FromHsl(double h, double s, double l)
+    {
+        double c = (1 - Math.Abs(2 * l - 1)) * s, x = c * (1 - Math.Abs(h / 60 % 2 - 1)), m = l - c / 2;
+        (double r, double g, double b) = h < 60 ? (c, x, 0.0) : h < 120 ? (x, c, 0.0) : h < 180 ? (0.0, c, x)
+                                       : h < 240 ? (0.0, x, c) : h < 300 ? (x, 0.0, c) : (c, 0.0, x);
+        return Color.FromRgb((byte)Math.Round((r + m) * 255), (byte)Math.Round((g + m) * 255), (byte)Math.Round((b + m) * 255));
+    }
+
+    void Color_Checked(object sender, RoutedEventArgs e)
+    {
+        if (_syncing || !IsLoaded) return;
+        if (sender is RadioButton { Tag: string hex }) SetInkColor((Color)ColorConverter.ConvertFromString(hex));
+    }
+
+    void ColorCustom_Click(object sender, RoutedEventArgs e) => PalettePopup.IsOpen = true;
+
+    void PalettePopup_Closed(object? sender, EventArgs e) => SyncColorSwatches();
+
+    void SetInkColor(Color c)
+    {
+        if (IsDrawTool(_tool)) _inkColor[_tool] = c;
+        UpdateDrawPanel();
+        PositionText();
+        _textBox?.Focus();
+    }
+
+    /// <summary>今の道具の色に合わせて、色の丸の選択を合わせる。</summary>
+    void SyncColorSwatches()
+    {
+        if (!IsDrawTool(_tool)) return;
+        var c = _inkColor[_tool];
+        _syncing = true;
+        try
+        {
+            bool found = false;
+            foreach (var rb in ColorGrid.Children.OfType<RadioButton>())
+            {
+                if (rb.Tag is string hex && (Color)ColorConverter.ConvertFromString(hex) == c) { rb.IsChecked = true; found = true; }
+            }
+            var custom = found ? _customColor : c;
+            ColorCustom.Background = custom is { } cc ? new SolidColorBrush(cc) : Brushes.White;
+            ColorCustomPlus.Foreground = custom is { } c2 && (c2.R * 299 + c2.G * 587 + c2.B * 114) / 1000 < 140 ? Brushes.White : (Brush)FindResource("Text");
+            if (!found) { _customColor = c; ColorCustom.IsChecked = true; }
+        }
+        finally { _syncing = false; }
+    }
+
+    void UpdateDrawPanel()
+    {
+        bool draw = IsDrawTool(_tool) && !_auto;
+        DrawPanel.Visibility = draw ? Visibility.Visible : Visibility.Collapsed;
+        if (!draw) return;
+        DrawTitle.Text = _tool switch { Tool.Pen => "ペンの設定", Tool.Rect => "四角の設定", _ => "文字の設定" };
+        WidthRow.Visibility = _tool != Tool.Text ? Visibility.Visible : Visibility.Collapsed;
+        TextOptions.Visibility = _tool == Tool.Text ? Visibility.Visible : Visibility.Collapsed;
+        RectFill.Visibility = _tool == Tool.Rect ? Visibility.Visible : Visibility.Collapsed;
+        if (_tool != Tool.Text)
+        {
+            _syncing = true;
+            DrawWidth.Value = _inkWidth[_tool];
+            _syncing = false;
+            DrawWidthText.Text = $"{DrawWidth.Value:0.#} mm";
+        }
+        DrawHint.Text = _tool switch
+        {
+            Tool.Pen => "線は半透明です。下の文字は見えたままです。Shift キーを押しながらドラッグすると直線になります。",
+            Tool.Rect => "ページ上をドラッグして四角を描きます。" + (RectFill.IsChecked == true ? "中は半透明で塗ります。" : ""),
+            _ => _textBox != null
+                ? "入力欄の外をクリックするか Ctrl+Enter で確定します。Esc で取り消します。"
+                : "文字を入れたい所をクリックして入力します。Enter で改行できます。",
+        };
+        SyncColorSwatches();
+
+        var c = _inkColor[_tool];
+        var kind = _s?.Current?.Kind;
+        bool note = kind != null && PageBuffer.NeedsColor(kind.Value, c.R, c.G, c.B);
+        ColorNote.Visibility = note ? Visibility.Visible : Visibility.Collapsed;
+        if (note)
+            ColorNoteText.Text = kind == PixelKind.Bilevel
+                ? "白黒のページに色をつけると、カラーで保存されます（ファイルが大きくなります）。黒なら白黒のままです。"
+                : "グレーのページに色をつけると、カラーで保存されます（ファイルが大きくなります）。";
+    }
+
+    void DrawWidth_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (DrawWidthText != null) DrawWidthText.Text = $"{DrawWidth.Value:0.#} mm";
+        if (_syncing || !IsDrawTool(_tool) || _tool == Tool.Text) return;
+        _inkWidth[_tool] = DrawWidth.Value;
+    }
+
+    void TextSize_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (TextSizeText != null) TextSizeText.Text = $"{TextSize.Value:0} pt";
+        PositionText();
+    }
+
+    void TextStyle_Changed(object sender, RoutedEventArgs e) => PositionText();
+
+    void RectFill_Changed(object sender, RoutedEventArgs e) { if (IsLoaded) UpdateDrawPanel(); }
+
     // ================================================================ 元に戻す／やり直し
 
     void Undo_Click(object sender, RoutedEventArgs e) => _ = ApplyHistoryAsync(false);
@@ -680,6 +1021,7 @@ public partial class MainWindow : Window
     async Task ApplyHistoryAsync(bool redo)
     {
         if (_s == null || _busy || _auto || _dragging) return;
+        CommitText();
         if (redo ? !_s.History.CanRedo : !_s.History.CanUndo) return;
         var s = _s;
         var entry = redo ? s.History.PeekRedo! : s.History.PeekUndo!;
@@ -917,6 +1259,7 @@ public partial class MainWindow : Window
 
         EraserPanel.Visibility = _tool == Tool.Eraser ? Visibility.Visible : Visibility.Collapsed;
         RangePanel.Visibility = _tool == Tool.Range ? Visibility.Visible : Visibility.Collapsed;
+        UpdateDrawPanel();
         RangeApply.IsEnabled = _selection is { IsEmpty: false } && editable;
         RangeHint.Text = _selection is { IsEmpty: false }
             ? "画像のサイズは変わりません。Delete キーでも消せます。"
@@ -931,7 +1274,7 @@ public partial class MainWindow : Window
         RedoButton.ToolTip = RedoButton.IsEnabled ? $"やり直し：{_s!.History.PeekRedo!.Label}（Ctrl+Y）" : "やり直し（Ctrl+Y）";
 
         PageSurface.Cursor = !editable ? null : _auto ? (ScopeRect.IsChecked == true ? Cursors.Cross : null)
-                           : _tool == Tool.Eraser ? Cursors.None : Cursors.Cross;
+                           : _tool == Tool.Eraser ? Cursors.None : _tool == Tool.Text ? Cursors.IBeam : Cursors.Cross;
 
         ReadOnlyBanner.Visibility = has && !editable ? Visibility.Visible : Visibility.Collapsed;
         if (has && !editable) ReadOnlyText.Text = $"編集できません：{_s!.File.UnsupportedReason} 表示と印刷だけできます。";
@@ -945,7 +1288,7 @@ public partial class MainWindow : Window
             var p = _s.CurrentInfo;
             AddChip($"ページ {_s.CurrentIndex + 1} / {_s.File.Pages.Count}");
             AddChip(p.PaperLabel);
-            AddChip(p.ColorLabel);
+            AddChip(_s.KindChanged(_s.CurrentIndex) ? $"カラー（{p.ColorLabel}から変更）" : p.ColorLabel);
             AddChip(p.DpiLabel);
             AddChip(p.CompressionLabel);
         }
@@ -975,6 +1318,14 @@ public partial class MainWindow : Window
         var mod = Keyboard.Modifiers;
         bool ctrl = mod.HasFlag(ModifierKeys.Control), shift = mod.HasFlag(ModifierKeys.Shift);
         if (_busy) { e.Handled = e.Key != Key.System; return; }
+        if (_textBox != null && _textBox.IsKeyboardFocusWithin)
+        {
+            // 文字の入力中は、入力欄にキーを渡す（確定・取り消し・保存・印刷だけ受け付ける）
+            if (e.Key == Key.Escape) { CancelText(); e.Handled = true; return; }
+            if (e.Key == Key.Enter && ctrl) { CommitText(); e.Handled = true; return; }
+            if (!(ctrl && e.Key is Key.S or Key.P)) return;
+            CommitText();
+        }
         switch (e.Key)
         {
             case Key.O when ctrl: e.Handled = true; Open_Click(this, e); break;
@@ -990,7 +1341,8 @@ public partial class MainWindow : Window
             case Key.PageUp: e.Handled = true; await GoPageAsync(-1); break;
             case Key.Delete when _tool == Tool.Range && !_auto: e.Handled = true; ApplyRange(); break;
             case Key.Escape:
-                if (_auto) { ExitAuto(apply: false); e.Handled = true; }
+                if (_textBox != null) { CancelText(); e.Handled = true; }
+                else if (_auto) { ExitAuto(apply: false); e.Handled = true; }
                 else if (_selection != null) { _selection = null; Overlay.Selection = null; Overlay.InvalidateVisual(); UpdateUi(); e.Handled = true; }
                 break;
         }
