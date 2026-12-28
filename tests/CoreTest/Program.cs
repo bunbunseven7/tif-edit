@@ -270,6 +270,57 @@ Console.WriteLine("--- 書いた文字を取り除く（直す・動かす）");
     Check(!s.History.IsApplied(textEntry) && s.History.ChangedAfter(textEntry, 0), "文字入れを元に戻すと取り除けない");
 }
 
+// 回転：画素そのものを回す。縦横・dpi が入れ替わり、元に戻すと逆に回る
+Console.WriteLine("--- 回転");
+{
+    // 小さな画像で画素の行き先を確かめる（3×2、右上だけ黒）
+    var small = new PageBuffer(3, 2, PixelKind.Gray8, new byte[] { 255, 255, 0, 255, 255, 255 });
+    var r1 = small.Rotate(1); var r2 = small.Rotate(2); var r3 = small.Rotate(-1);
+    Check(r1.Width == 2 && r1.Height == 3 && r1.Data[5] == 0, "右に90°：右上の点は右下へ");
+    Check(r2.Width == 3 && r2.Data[3] == 0, "180°：右上の点は左下へ");
+    Check(r3.Width == 2 && r3.Data[0] == 0, "左に90°：右上の点は左上へ");
+    var rgb3 = new PageBuffer(2, 1, PixelKind.Rgb8, new byte[] { 10, 20, 30, 40, 50, 60 });
+    var rr = rgb3.Rotate(1);
+    Check(rr.Width == 1 && rr.Height == 2 && rr.Data[0] == 10 && rr.Data[3] == 40, "カラーも色の順のまま回る");
+
+    // FAX（204×98dpi）を右に回して保存：縦横と dpi が入れ替わる
+    string src = Path.Combine(outDir, "rotate_fax.tif");
+    File.Copy(fax, src, true);
+    using var s = new EditSession(TiffFile.Open(src));
+    var b = s.LoadPage(0);
+    var p0 = s.File.Pages[0];
+    int w0 = b.Width, h0 = b.Height;
+    // 目印：左上に黒い四角を描く（記録しない）
+    for (int y = 5; y < 25; y++) for (int x = 5; x < 45; x++) b.Data[y * b.Width + x] = 0;
+    var rec = s.History.Begin("右に回転");
+    s.Rotate(new[] { 0 }, 1, rec); s.History.Commit(rec);
+    var c = s.Current!;
+    var info = s.CurrentInfo;
+    Check(c.Width == h0 && c.Height == w0 && info.Width == h0 && info.Height == w0, $"縦横が入れ替わる（{w0}×{h0} → {c.Width}×{c.Height}）");
+    Check(Math.Abs(info.XDpi - p0.YDpi) < 0.5 && Math.Abs(info.YDpi - p0.XDpi) < 0.5, $"dpi も入れ替わる（{info.DpiLabel}）");
+    Check(c.IsDark(c.Width - 10, 10) && !c.IsDark(10, 10), "左上の目印は右上へ");
+    Check(Math.Abs(info.WidthMm - p0.HeightMm) < 0.5, "紙の上の大きさも入れ替わる");
+    // 2ページ目へ移って戻る（一時ファイルから回したまま読める）
+    s.LoadPage(1); s.LoadPage(0);
+    Check(s.Current!.Width == h0 && s.Current.IsDark(s.Current.Width - 10, 10), "ページを移っても回したまま");
+    // 元に戻す → やり直し
+    s.ApplyHistory(false);
+    Check(s.Current!.Width == w0 && s.CurrentInfo.Width == w0 && s.Current.IsDark(10, 10) && s.TurnsOf(0) == 0, "元に戻すと元の向き");
+    s.ApplyHistory(true);
+    Check(s.Current!.Width == h0 && s.TurnsOf(0) == 1, "やり直すとまた回る");
+    // すべてのページを 180°（表示していないページも）
+    var rec2 = s.History.Begin("180°回転（すべてのページ）");
+    s.Rotate(Enumerable.Range(0, s.File.Pages.Count).ToList(), 2, rec2); s.History.Commit(rec2);
+    Check(s.TurnsOf(0) == 3 && s.TurnsOf(1) == 2 && s.Current!.IsDark(10, s.Current.Height - 11), "すべてのページを180°（1ページ目は左上の目印が左下へ）");
+    Saver.Save(s, src, new SaveOptions(), null, default);
+    var q0 = s.File.Pages[0]; var q1 = s.File.Pages[1];
+    Check(q0.Width == h0 && q0.Height == w0 && Math.Abs(q0.XDpi - p0.YDpi) < 0.5 && q0.Compression == p0.Compression, $"保存後：1ページ目は縦横・dpi が入れ替わり、圧縮はそのまま（{q0.Width}×{q0.Height} {q0.DpiLabel} {q0.CompressionLabel}）");
+    Check(q1.Width == w0 && Math.Abs(q1.XDpi - p0.XDpi) < 0.5, "保存後：180°のページは縦横そのまま");
+    var d0 = s.File.Decode(0);
+    Check(d0.IsDark(10, d0.Height - 11) && !d0.IsDark(10, 10), "保存後も目印は回した位置");
+    Check(s.TurnsOf(0) == 0 && !s.History.CanUndo, "保存すると回転の記録は片付く");
+}
+
 Console.WriteLine(failures == 0 ? "すべてOK" : $"{failures}件 NG");
 return failures == 0 ? 0 : 1;
 

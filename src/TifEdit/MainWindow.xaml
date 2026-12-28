@@ -38,6 +38,28 @@
                     <Button x:Name="RedoButton" Style="{StaticResource BarButton}" Click="Redo_Click" ToolTip="やり直し（Ctrl+Y）">
                         <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE7A6;"/><TextBlock Text="やり直し" Margin="8,0,0,0"/></StackPanel>
                     </Button>
+                    <Rectangle Width="1" Fill="{StaticResource Line}" Margin="10,16"/>
+                    <Button x:Name="RotateLeftButton" Style="{StaticResource BarButton}" Click="RotateLeft_Click" ToolTip="このページを左に90°回す（Ctrl+L）">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Style="{StaticResource Icon}" Text="&#xE7AD;" RenderTransformOrigin="0.5,0.5"><TextBlock.RenderTransform><ScaleTransform ScaleX="-1"/></TextBlock.RenderTransform></TextBlock>
+                            <TextBlock Text="左に回転" Margin="8,0,0,0"/>
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="RotateRightButton" Style="{StaticResource BarButton}" Click="RotateRight_Click" ToolTip="このページを右に90°回す（Ctrl+R）">
+                        <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE7AD;"/><TextBlock Text="右に回転" Margin="8,0,0,0"/></StackPanel>
+                    </Button>
+                    <Button x:Name="RotateMoreButton" Style="{StaticResource BarButton}" Click="RotateMore_Click" ToolTip="180°の回転、すべてのページの回転" Padding="6,6">
+                        <TextBlock Style="{StaticResource Icon}" Text="&#xE70D;" FontSize="12"/>
+                        <Button.ContextMenu>
+                            <ContextMenu x:Name="RotateMenu" FontSize="14">
+                                <MenuItem Header="このページを180°回転" Click="RotatePage180_Click"/>
+                                <Separator/>
+                                <MenuItem Header="すべてのページを右に90°回転" Click="RotateAllRight_Click"/>
+                                <MenuItem Header="すべてのページを左に90°回転" Click="RotateAllLeft_Click"/>
+                                <MenuItem Header="すべてのページを180°回転" Click="RotateAll180_Click"/>
+                            </ContextMenu>
+                        </Button.ContextMenu>
+                    </Button>
                 </StackPanel>
 
                 <!-- 自動の汚れ取りのときの見出し -->

@@ -32,7 +32,7 @@ public static class Saver
         {
             try
             {
-                file.WriteAll(tmp, opt, i => s.PageForSave(i), progress, ct);
+                file.WriteAll(tmp, opt, i => s.PageForSave(i), progress, ct, s.InfoOf);
                 try { File.SetAttributes(tmp, File.GetAttributes(tmp) | FileAttributes.Hidden); } catch { }
             }
             catch (UnauthorizedAccessException ex)

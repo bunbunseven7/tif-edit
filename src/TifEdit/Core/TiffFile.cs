@@ -7,8 +7,8 @@ namespace TifEdit.Core;
 public sealed class PageInfo
 {
     public int Directory { get; init; }
-    public int Width { get; init; }
-    public int Height { get; init; }
+    public int Width { get; internal set; }
+    public int Height { get; internal set; }
     public PixelKind? Kind { get; init; }          // null は編集できない形式（表示のみ）
     public string? UnsupportedReason { get; init; }
     public Photometric Photometric { get; init; }
@@ -16,15 +16,15 @@ public sealed class PageInfo
     public int SamplesPerPixel { get; init; }
     public Compression Compression { get; init; }
     public bool HasResolution { get; init; }
-    public float XRes { get; init; }
-    public float YRes { get; init; }
+    public float XRes { get; internal set; }
+    public float YRes { get; internal set; }
     public ResUnit ResUnit { get; init; }
     public FillOrder FillOrder { get; init; } = FillOrder.MSB2LSB;
     public int Group3Options { get; init; }
     public int Group4Options { get; init; }
     public int Predictor { get; init; } = 1;
     public int Orientation { get; init; } = 1;
-    public int RowsPerStrip { get; init; }
+    public int RowsPerStrip { get; internal set; }
     public bool IsTiled { get; init; }
     public byte[]? Icc { get; init; }
     /// <summary>色以外の追加の値（透明度など）の数。8bit×4 の RGB＋α など。</summary>
@@ -36,6 +36,16 @@ public sealed class PageInfo
     public List<string> OtherInfo { get; init; } = new();
 
     public bool Editable => Kind != null;
+
+    /// <summary>90°回したページの情報（縦横の画素数と dpi を入れ替える）。</summary>
+    public PageInfo Turned()
+    {
+        var c = (PageInfo)MemberwiseClone();
+        (c.Width, c.Height) = (Height, Width);
+        (c.XRes, c.YRes) = (YRes, XRes);
+        c.RowsPerStrip = 0;   // 元の帯の高さは使わない
+        return c;
+    }
 
     /// <summary>dpi（インチあたり）。不明なときは 200 とみなす。</summary>
     public double XDpi => !HasResolution || XRes <= 0 ? 200 : ResUnit == ResUnit.CENTIMETER ? XRes * 2.54 : XRes;
@@ -508,7 +518,8 @@ public sealed class TiffFile : IDisposable
     /// 全ページを新しいファイルに書き出す（古い画像データ・縮小画像は持ち込まない）。
     /// getPage は保存する画素（編集後）を返す。
     /// </summary>
-    public void WriteAll(string outPath, SaveOptions opt, Func<int, PageBuffer> getPage, Action<int>? progress, CancellationToken ct)
+    public void WriteAll(string outPath, SaveOptions opt, Func<int, PageBuffer> getPage, Action<int>? progress, CancellationToken ct,
+                         Func<int, PageInfo>? getInfo = null)
     {
         using var outTif = Tiff.Open(outPath, "w") ?? throw new IOException("保存用のファイルを作れませんでした。");
         int n = Pages.Count;
@@ -516,7 +527,7 @@ public sealed class TiffFile : IDisposable
         {
             ct.ThrowIfCancellationRequested();
             progress?.Invoke(i);
-            var p = Pages[i];
+            var p = getInfo?.Invoke(i) ?? Pages[i];
             var buf = getPage(i);
             WritePage(outTif, p, buf, i, n, opt);
             if (!outTif.WriteDirectory()) throw new IOException($"{i + 1}ページ目を書き込めませんでした。");

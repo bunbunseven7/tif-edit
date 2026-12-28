@@ -35,7 +35,7 @@ public partial class PrintWindow : Window
         PagesAll.Content = $"すべて（{n}ページ）";
 
         // A3の書類ならA3を初めに選ぶ
-        if (s.File.Pages[currentPage].PaperLabel == "A3") PaperBox.SelectedIndex = 1;
+        if (s.InfoOf(currentPage).PaperLabel == "A3") PaperBox.SelectedIndex = 1;
 
         try
         {
@@ -198,7 +198,7 @@ public partial class PrintWindow : Window
         PrevButton.IsEnabled = _previewPos > 0;
         NextButton.IsEnabled = _previewPos < pages.Count - 1;
         int page = pages[_previewPos];
-        var info = _s.File.Pages[page];
+        var info = _s.InfoOf(page);
         var l = ComputeLayout(info);
         string pct = $"{Math.Round(l.Scale * 100):0}%";
         PreviewText.Text = $"{_previewPos + 1} / {pages.Count}ページ　{PaperName}用紙に{pct}で印刷" +
@@ -273,7 +273,7 @@ public partial class PrintWindow : Window
         {
             int index = _pages[pageNumber];
             _w.BusyText.Text = $"印刷しています… {pageNumber + 1} / {_pages.Count}ページ";
-            var info = _w._s.File.Pages[index];
+            var info = _w._s.InfoOf(index);
             var buf = _w._s.PageForSave(index);
             var bmp = Imaging.ForPrint(buf, info.XDpi, info.YDpi);
             var visual = BuildPage(bmp, _w.ComputeLayout(info), 96);

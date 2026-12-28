@@ -22,7 +22,10 @@ public sealed class UndoManager
         internal readonly Dictionary<int, PageBuffer> Swaps = new();
         /// <summary>実際に変えた範囲（タイルに広げる前）。後から一部だけ取り出すときに使う。</summary>
         internal readonly Dictionary<int, List<PixelRect>> Areas = new();
-        public IEnumerable<int> PageIndexes => Pages.Keys.Union(Swaps.Keys).OrderBy(p => p);
+        /// <summary>回転（右回りに 90°×回数）。元に戻すときは逆に回すだけなので、画素は記録しない。</summary>
+        internal readonly Dictionary<int, int> Turns = new();
+        public IReadOnlyDictionary<int, int> TurnsByPage => Turns;
+        public IEnumerable<int> PageIndexes => Pages.Keys.Union(Swaps.Keys).Union(Turns.Keys).OrderBy(p => p);
         public long Bytes => Pages.Values.SelectMany(l => l).Sum(p => (long)p.Pixels.Length) + Swaps.Values.Sum(b => (long)b.Data.Length);
     }
 
@@ -59,7 +62,15 @@ public sealed class UndoManager
             _entry.Swaps[page] = before;
         }
 
-        public bool HasChanges => _entry.Pages.Count > 0 || _entry.Swaps.Count > 0;
+        /// <summary>ページを回したことを記録する（回転は他の変更と別の操作にする）。</summary>
+        public void Turned(int page, int turns)
+        {
+            if (_entry.Pages.ContainsKey(page) || _entry.Swaps.ContainsKey(page))
+                throw new InvalidOperationException("回転は、他の変更と別の操作として記録してください。");
+            _entry.Turns[page] = (_entry.Turns.GetValueOrDefault(page) + turns) % 4;
+        }
+
+        public bool HasChanges => _entry.Pages.Count > 0 || _entry.Swaps.Count > 0 || _entry.Turns.Count > 0;
 
         /// <summary>まだ確定していないこの記録の変更を取り消す（画素を記録前に戻す）。戻した範囲を返す。</summary>
         public PixelRect Revert(int page, PageBuffer buf)
@@ -96,8 +107,19 @@ public sealed class UndoManager
         if (i < 0) return true;
         if (!e.Areas.TryGetValue(page, out var mine)) return false;
         for (int j = i + 1; j < _undo.Count; j++)
-            if (_undo[j].Areas.TryGetValue(page, out var later) && later.Any(a => mine.Any(m => !a.Intersect(m).IsEmpty)))
+            if (_undo[j].Turns.ContainsKey(page)) return true;   // 回したあとは位置が変わる
+            else if (_undo[j].Areas.TryGetValue(page, out var later) && later.Any(a => mine.Any(m => !a.Intersect(m).IsEmpty)))
                 return true;
+        return false;
+    }
+
+    /// <summary>e より後に、そのページを回したか（回すと、e で書いた位置はもう合わない）。</summary>
+    public bool TurnedAfter(Entry e, int page)
+    {
+        int i = _undo.IndexOf(e);
+        if (i < 0) return true;
+        for (int j = i + 1; j < _undo.Count; j++)
+            if (_undo[j].Turns.ContainsKey(page)) return true;
         return false;
     }
 
@@ -179,6 +201,13 @@ public sealed class UndoManager
 
         foreach (var page in e.PageIndexes)
         {
+            if (e.Turns.TryGetValue(page, out int t))
+            {
+                var rotated = getBuffer(page).Rotate(undo ? -t : t);
+                replace(page, rotated);
+                changed[page] = rotated.Bounds;
+                continue;
+            }
             // 記録した順（種類の変更→画素の変更）の逆で戻し、同じ順でやり直す
             if (!undo) Swap(page);
             if (e.Pages.TryGetValue(page, out var patches))

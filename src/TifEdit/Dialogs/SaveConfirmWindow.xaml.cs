@@ -65,7 +65,7 @@ public partial class SaveConfirmWindow : Window
         {
             var parts = kindPages.Take(8).Select(i =>
             {
-                var p = file.Pages[i];
+                var p = s.InfoOf(i);
                 var f = TiffFile.PlanOutput(p, s.KindOf(i)!.Value, new SaveOptions { JpegAsLzw = true });
                 string comp = f.Compression != p.Compression ? $"、{p.CompressionLabel}→{TiffFile.CompressionName(f.Compression)}" : "";
                 return $"{i + 1}ページ目（{p.ColorLabel}→カラー{comp}）";

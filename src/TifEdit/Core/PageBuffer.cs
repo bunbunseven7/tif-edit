@@ -128,6 +128,37 @@ public sealed class PageBuffer
         }
     }
 
+    /// <summary>右回りに 90°×turns 回した新しいバッファ（turns は負なら左回り）。</summary>
+    public PageBuffer Rotate(int turns)
+    {
+        turns = ((turns % 4) + 4) % 4;
+        if (turns == 0) return this;
+        int w = Width, h = Height, bpp = Bpp;
+        var nb = turns == 2 ? new PageBuffer(w, h, Kind) : new PageBuffer(h, w, Kind);
+        var s = Data; var d = nb.Data;
+        int nw = nb.Width;
+        // 新しい画像の1行ずつ作る（書き込みが連続するので速い）
+        Parallel.For(0, nb.Height, ny =>
+        {
+            int o = ny * nw * bpp;
+            for (int nx = 0; nx < nw; nx++, o += bpp)
+            {
+                // 新しい (nx, ny) に来る元の画素
+                int sx, sy;
+                switch (turns)
+                {
+                    case 1: sx = ny; sy = h - 1 - nx; break;          // 右に90°
+                    case 2: sx = w - 1 - nx; sy = h - 1 - ny; break;  // 180°
+                    default: sx = w - 1 - ny; sy = nx; break;         // 左に90°
+                }
+                int i = (sy * w + sx) * bpp;
+                d[o] = s[i];
+                if (bpp == 3) { d[o + 1] = s[i + 1]; d[o + 2] = s[i + 2]; }
+            }
+        });
+        return nb;
+    }
+
     /// <summary>カラー（RGB）に変えた新しいバッファ。見た目は変わらない。</summary>
     public PageBuffer ToRgb()
     {

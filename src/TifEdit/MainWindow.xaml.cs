@@ -380,7 +380,7 @@ public partial class MainWindow : Window
     {
         if (_s == null || index >= _pages.Count) return;
         var s = _s;
-        var p = s.File.Pages[index];
+        var p = s.InfoOf(index);
         try
         {
             var th = await Task.Run(() => Imaging.Downscale(index == s.CurrentIndex ? s.Current! : s.PageForSave(index), p.XDpi, p.YDpi, 152, 212));
@@ -439,9 +439,13 @@ public partial class MainWindow : Window
         var buf = _s?.Current;
         if (buf == null) return;
         var fmt = Imaging.FormatOf(buf);
-        if ((_bmp != null && _bmp.Format != fmt) || (_display != null && _display.Format != fmt))
+        bool sized = Overlay.ImageWidth != buf.Width || Overlay.ImageHeight != buf.Height;
+        if (sized || (_bmp != null && (_bmp.Format != fmt || _bmp.PixelWidth != buf.Width)) || (_display != null && _display.Format != fmt))
         {
-            // 白黒⇔カラーが変わった（元に戻す・やり直し）
+            // 白黒⇔カラー・縦横が変わった（回転・元に戻す・やり直し）
+            Overlay.ImageWidth = buf.Width;
+            Overlay.ImageHeight = buf.Height;
+            if (sized) { _selection = null; Overlay.Selection = null; }
             _bmp = null;
             _display = null;
             ApplyZoom();
@@ -990,7 +994,7 @@ public partial class MainWindow : Window
             r.Inflate(pad * Ink.XScale(p), pad);
             if (!r.Contains(px)) continue;
             int i = _s.History.IndexOf(e);
-            if (i <= best) continue;
+            if (i <= best || _s.History.TurnedAfter(e, t.Page)) continue;
             // 直したあとの文字があれば、古い方はもう無い
             if (_textReplaces.Any(kv => kv.Value == e && _s.History.IsApplied(kv.Key))) continue;
             best = i; entry = e; item = t;
@@ -1214,6 +1218,61 @@ public partial class MainWindow : Window
 
     void RectFill_Changed(object sender, RoutedEventArgs e) { if (IsLoaded) UpdateDrawPanel(); }
 
+    // ================================================================ 回転
+
+    void RotateLeft_Click(object sender, RoutedEventArgs e) => _ = RotateAsync(-1, false);
+    void RotateRight_Click(object sender, RoutedEventArgs e) => _ = RotateAsync(1, false);
+    void RotatePage180_Click(object sender, RoutedEventArgs e) => _ = RotateAsync(2, false);
+    void RotateAllRight_Click(object sender, RoutedEventArgs e) => _ = RotateAsync(1, true);
+    void RotateAllLeft_Click(object sender, RoutedEventArgs e) => _ = RotateAsync(-1, true);
+    void RotateAll180_Click(object sender, RoutedEventArgs e) => _ = RotateAsync(2, true);
+
+    void RotateMore_Click(object sender, RoutedEventArgs e)
+    {
+        RotateMenu.PlacementTarget = RotateMoreButton;
+        RotateMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+        RotateMenu.IsOpen = true;
+    }
+
+    /// <summary>ページを右回りに 90°×turns 回す（負なら左回り）。画素そのものを回す（1回の「元に戻す」で戻る）。</summary>
+    async Task RotateAsync(int turns, bool all)
+    {
+        if (!CanEdit || _auto || _dragging) return;
+        CommitText();
+        var s = _s!;
+        var pages = all ? Enumerable.Range(0, s.File.Pages.Count).ToList() : new List<int> { s.CurrentIndex };
+        string label = (turns == 2 ? "180°回転" : turns > 0 ? "右に回転" : "左に回転") + (all ? "（すべてのページ）" : "");
+        var rec = s.History.Begin(label);
+        int n = pages.Count;
+        SetBusy("回しています…", 0, n);
+        try
+        {
+            await Task.Run(() => s.Rotate(pages, turns, rec,
+                done => Dispatcher.BeginInvoke(() => { if (n > 1) SetBusy($"回しています… {done} / {n}ページ", done, n); })));
+        }
+        catch (Exception ex)
+        {
+            Log.Error("回転でエラー", ex);
+            MessageDialog.Show(this, "回転", "回せませんでした", (rec.HasChanges ? "「元に戻す」で、回す前に戻せます。\n" : "") + ex.Message, "OK");
+        }
+        finally
+        {
+            s.History.Commit(rec);
+            SetBusy(null);
+        }
+        if (s != _s) return;
+        Log.Info($"{label}: {n}ページ");
+        foreach (int i in rec.Entry.PageIndexes)
+        {
+            _found.Remove(i);
+            _excluded.Remove(i);
+            _pages[i].Changed = true;
+            _ = RefreshThumbAsync(i);
+        }
+        UpdateView(s.Current!.Bounds);
+        UpdateUi();
+    }
+
     // ================================================================ 元に戻す／やり直し
 
     void Undo_Click(object sender, RoutedEventArgs e) => _ = ApplyHistoryAsync(false);
@@ -1315,7 +1374,7 @@ public partial class MainWindow : Window
             int done = 0;
             foreach (int i in pageList)
             {
-                var p = s.File.Pages[i];
+                var p = s.InfoOf(i);
                 var list = await Task.Run(() =>
                 {
                     var buf = i == s.CurrentIndex ? s.Current! : s.PageForSave(i);
@@ -1469,6 +1528,7 @@ public partial class MainWindow : Window
         SaveButton.IsEnabled = editable;
         SaveAsButton.IsEnabled = editable;
         PrintButton.IsEnabled = has;
+        RotateLeftButton.IsEnabled = RotateRightButton.IsEnabled = RotateMoreButton.IsEnabled = editable;
         UndoButton.IsEnabled = editable && _s!.History.CanUndo;
         RedoButton.IsEnabled = editable && _s!.History.CanRedo;
         UndoButton.ToolTip = UndoButton.IsEnabled ? $"元に戻す：{_s!.History.PeekUndo!.Label}（Ctrl+Z）" : "元に戻す（Ctrl+Z）";
@@ -1533,6 +1593,8 @@ public partial class MainWindow : Window
             case Key.S when ctrl && shift: e.Handled = true; await SaveAsFlowAsync(); break;
             case Key.S when ctrl: e.Handled = true; await SaveFlowAsync(); break;
             case Key.P when ctrl: e.Handled = true; Print_Click(this, e); break;
+            case Key.R when ctrl && !_auto: e.Handled = true; await RotateAsync(1, false); break;
+            case Key.L when ctrl && !_auto: e.Handled = true; await RotateAsync(-1, false); break;
             case Key.Z when ctrl && !_auto: e.Handled = true; await ApplyHistoryAsync(false); break;
             case Key.Y when ctrl && !_auto: e.Handled = true; await ApplyHistoryAsync(true); break;
             case Key.OemPlus or Key.Add when ctrl: e.Handled = true; ZoomStep(1); break;
