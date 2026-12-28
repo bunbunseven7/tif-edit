@@ -130,12 +130,21 @@ public static class Ink
 
     public static Typeface TypefaceOf(bool bold) => new(DocFont, FontStyles.Normal, bold ? FontWeights.Bold : FontWeights.Normal, FontStretches.Normal);
 
-    /// <summary>文字（左上が origin、画像の画素）。</summary>
-    public static (Rect bounds, Action<DrawingContext> draw) Text(PageInfo p, string text, Point origin, double sizePt, bool bold)
+    /// <summary>文字の大きさ（ポイント）での、ふつうの行の高さ（画像の縦の画素）。</summary>
+    public static double NormalLineHeightPx(PageInfo p, double sizePt, bool bold) =>
+        new FormattedText("あ", CultureInfo.GetCultureInfo("ja-JP"), FlowDirection.LeftToRight, TypefaceOf(bold),
+                          PtToPx(p, sizePt), Brushes.White, 1.0).Height;
+
+    /// <summary>
+    /// 文字（左上が origin、画像の画素）。lineSpacing は行の高さの倍率（1 = ふつう）。
+    /// 1 以外のときは、入力欄（TextBlock.LineHeight・BlockLineHeight）と同じ行の高さにする。
+    /// </summary>
+    public static (Rect bounds, Action<DrawingContext> draw) Text(PageInfo p, string text, Point origin, double sizePt, bool bold, double lineSpacing = 1)
     {
         double k = XScale(p);
         var ft = new FormattedText(text, CultureInfo.GetCultureInfo("ja-JP"), FlowDirection.LeftToRight, TypefaceOf(bold),
                                    PtToPx(p, sizePt), Brushes.White, 1.0);
+        if (Math.Abs(lineSpacing - 1) > 0.001) ft.LineHeight = NormalLineHeightPx(p, sizePt, bold) * lineSpacing;
         var geo = ft.BuildGeometry(new Point(0, 0));
         geo.Freeze();
         var gb = geo.Bounds;

@@ -266,6 +266,12 @@
                                 <Slider x:Name="TextSize" Minimum="6" Maximum="72" Value="14" IsSnapToTickEnabled="True" TickFrequency="1" Margin="12,0,0,0"
                                         VerticalAlignment="Center" ValueChanged="TextSize_ValueChanged"/>
                             </DockPanel>
+                            <DockPanel Margin="0,12,0,0">
+                                <TextBlock Text="行間" FontSize="14" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="TextLineSpacingText" DockPanel.Dock="Right" FontSize="14" VerticalAlignment="Center" Width="60" TextAlignment="Right"/>
+                                <Slider x:Name="TextLineSpacing" Minimum="0.8" Maximum="3" Value="1" IsSnapToTickEnabled="True" TickFrequency="0.1" Margin="12,0,0,0"
+                                        VerticalAlignment="Center" ValueChanged="TextLineSpacing_ValueChanged"/>
+                            </DockPanel>
                             <CheckBox x:Name="TextBold" Content="太字" Margin="0,10,0,0" Checked="TextStyle_Changed" Unchecked="TextStyle_Changed"/>
                         </StackPanel>
 

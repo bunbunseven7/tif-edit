@@ -20,6 +20,8 @@ public sealed class UndoManager
         internal readonly Dictionary<int, List<Patch>> Pages = new();
         /// <summary>ページの種類を変えた（白黒→カラー）ときの、入れ替え用のバッファ。</summary>
         internal readonly Dictionary<int, PageBuffer> Swaps = new();
+        /// <summary>実際に変えた範囲（タイルに広げる前）。後から一部だけ取り出すときに使う。</summary>
+        internal readonly Dictionary<int, List<PixelRect>> Areas = new();
         public IEnumerable<int> PageIndexes => Pages.Keys.Union(Swaps.Keys).OrderBy(p => p);
         public long Bytes => Pages.Values.SelectMany(l => l).Sum(p => (long)p.Pixels.Length) + Swaps.Values.Sum(b => (long)b.Data.Length);
     }
@@ -38,6 +40,8 @@ public sealed class UndoManager
             if (r.IsEmpty) return;
             if (!_saved.TryGetValue(page, out var set)) _saved[page] = set = new();
             if (!_entry.Pages.TryGetValue(page, out var list)) _entry.Pages[page] = list = new();
+            if (!_entry.Areas.TryGetValue(page, out var areas)) _entry.Areas[page] = areas = new();
+            areas.Add(r);
             for (int ty = r.Y / Tile; ty <= (r.Bottom - 1) / Tile; ty++)
                 for (int tx = r.X / Tile; tx <= (r.Right - 1) / Tile; tx++)
                 {
@@ -56,6 +60,16 @@ public sealed class UndoManager
         }
 
         public bool HasChanges => _entry.Pages.Count > 0 || _entry.Swaps.Count > 0;
+
+        /// <summary>まだ確定していないこの記録の変更を取り消す（画素を記録前に戻す）。戻した範囲を返す。</summary>
+        public PixelRect Revert(int page, PageBuffer buf)
+        {
+            if (_entry.Swaps.ContainsKey(page)) throw new InvalidOperationException("種類を変えた記録は取り消せません。");
+            var area = default(PixelRect);
+            if (_entry.Pages.TryGetValue(page, out var list))
+                foreach (var p in list) { buf.PasteRect(p.Rect, p.Pixels); area = area.Union(p.Rect); }
+            return area;
+        }
     }
 
     readonly List<Entry> _undo = new();
@@ -66,6 +80,65 @@ public sealed class UndoManager
     public bool CanRedo => _redo.Count > 0;
     public Entry? PeekUndo => _undo.Count > 0 ? _undo[^1] : null;
     public Entry? PeekRedo => _redo.Count > 0 ? _redo[^1] : null;
+
+    /// <summary>元に戻せる状態にある（取り消されていない・捨てられていない）操作か。</summary>
+    public bool IsApplied(Entry e) => _undo.Contains(e);
+    /// <summary>新しい操作ほど大きい番号。元に戻せる状態でなければ -1。</summary>
+    public int IndexOf(Entry e) => _undo.IndexOf(e);
+
+    /// <summary>
+    /// e より後の操作が、e で変えた範囲（page）に手を加えたか。
+    /// 元に戻せない状態の e も true（取り出せない）。種類の変更（白黒→カラー）だけなら見た目は変わらないので数えない。
+    /// </summary>
+    public bool ChangedAfter(Entry e, int page)
+    {
+        int i = _undo.IndexOf(e);
+        if (i < 0) return true;
+        if (!e.Areas.TryGetValue(page, out var mine)) return false;
+        for (int j = i + 1; j < _undo.Count; j++)
+            if (_undo[j].Areas.TryGetValue(page, out var later) && later.Any(a => mine.Any(m => !a.Intersect(m).IsEmpty)))
+                return true;
+        return false;
+    }
+
+    /// <summary>
+    /// e で変えた範囲だけを、e の前の画素に戻す（rec に記録する）。ChangedAfter が false のときだけ使う。
+    /// その後にページがカラーになっていれば、色を合わせて戻す。戻した範囲を返す。
+    /// </summary>
+    public PixelRect RestoreBefore(Entry e, int page, PageBuffer buf, Recorder rec)
+    {
+        var done = default(PixelRect);
+        if (!e.Pages.TryGetValue(page, out var patches) || !e.Areas.TryGetValue(page, out var areas)) return done;
+        foreach (var p in patches)
+        {
+            int srcBpp = p.Pixels.Length / (p.Rect.Width * p.Rect.Height);
+            foreach (var a in areas)
+            {
+                var sub = p.Rect.Intersect(a).Intersect(buf.Bounds);
+                if (sub.IsEmpty) continue;
+                rec.Touch(page, buf, sub);
+                var px = new byte[sub.Width * sub.Height * buf.Bpp];
+                for (int y = 0; y < sub.Height; y++)
+                {
+                    int si = ((sub.Y - p.Rect.Y + y) * p.Rect.Width + (sub.X - p.Rect.X)) * srcBpp;
+                    int di = y * sub.Width * buf.Bpp;
+                    for (int x = 0; x < sub.Width; x++, si += srcBpp, di += buf.Bpp)
+                    {
+                        if (srcBpp == buf.Bpp) { for (int c = 0; c < srcBpp; c++) px[di + c] = p.Pixels[si + c]; }
+                        else if (srcBpp == 1) { px[di] = px[di + 1] = px[di + 2] = p.Pixels[si]; }
+                        else
+                        {
+                            int l = (p.Pixels[si] * 299 + p.Pixels[si + 1] * 587 + p.Pixels[si + 2] * 114 + 500) / 1000;
+                            px[di] = buf.Kind == PixelKind.Bilevel ? (byte)(l < 128 ? 0 : 255) : (byte)l;
+                        }
+                    }
+                }
+                buf.PasteRect(sub, px);
+                done = done.Union(sub);
+            }
+        }
+        return done;
+    }
 
     public Recorder Begin(string label) => new(new Entry { Label = label });
 

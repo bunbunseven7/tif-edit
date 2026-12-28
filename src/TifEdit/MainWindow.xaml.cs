@@ -70,7 +70,19 @@ public partial class MainWindow : Window
     bool _syncing;
     List<Point>? _stroke;
     TextBox? _textBox;
+    Border? _textGrip;
     Point _textOrigin;
+    // 書き込んだ文字（あとで動かす・直すため）。その文字を書いた操作ごとに覚える。
+    sealed record TextItem(int Page, string Text, Point Origin, double SizePt, bool Bold, Color Color, double LineSpacing, Rect Bounds);
+    readonly Dictionary<UndoManager.Entry, TextItem> _textItems = new();
+    /// <summary>文字を直した操作 → 直す前の文字を書いた操作。</summary>
+    readonly Dictionary<UndoManager.Entry, UndoManager.Entry> _textReplaces = new();
+    // 直している文字：元の操作と、画像から一時的に取り除いた記録
+    UndoManager.Entry? _liftEntry;
+    UndoManager.Recorder? _liftRec;
+    // 文字を動かしているとき
+    bool _movingText;
+    Point _moveStartPx, _moveStartOrigin;
 
     public MainWindow()
     {
@@ -80,6 +92,7 @@ public partial class MainWindow : Window
         BuildPalette();
         EraserSize_ValueChanged(this, null!);
         TextSize_ValueChanged(this, null!);
+        TextLineSpacing_ValueChanged(this, null!);
         UpdateUi();
         Loaded += async (_, _) => await CheckUpdateAsync();
     }
@@ -145,6 +158,8 @@ public partial class MainWindow : Window
         _thumbCts?.Cancel();
         CancelText();
         ExitAuto(apply: false);
+        _textItems.Clear();
+        _textReplaces.Clear();
         _s?.Dispose();
         _s = null;
         _bmp = null;
@@ -245,6 +260,8 @@ public partial class MainWindow : Window
                 CancellationToken.None));
             Log.Info($"保存: {n}ページ 付加情報削除={opt.RemoveMetadata}");
             foreach (var p in _pages) p.Changed = false;
+            _textItems.Clear();   // 保存した文字は画像の一部になり、もう直せない
+            _textReplaces.Clear();
             SetBusy(null);
             UpdateUi();
             FlashStatus("保存しました");
@@ -596,8 +613,18 @@ public partial class MainWindow : Window
         {
             // 入力中なら、外をクリックしたので確定する
             if (_textBox != null) { CommitText(); return; }
-            BeginText(px);
             e.Handled = true;
+            if (HitText(px, out var entry, out var item))
+            {
+                // 書いた文字をつかむ：取り除いて入力欄に戻し、そのままドラッグで動かせる
+                if (!LiftText(entry!, item!)) return;
+                _movingText = true;
+                _moveStartPx = px;
+                _moveStartOrigin = _textOrigin;
+                PageSurface.CaptureMouse();
+                return;
+            }
+            BeginText(px, "");
         }
     }
 
@@ -634,6 +661,14 @@ public partial class MainWindow : Window
             }
             Overlay.InvalidateVisual();
         }
+        else if (_movingText)
+        {
+            MoveTextTo(px);
+        }
+        else if (_tool == Tool.Text && !_auto && _textBox == null && CanEdit)
+        {
+            PageSurface.Cursor = HitText(px, out _, out _) ? Cursors.SizeAll : Cursors.IBeam;
+        }
         else if (_dragging && _tool == Tool.Pen && _stroke != null && !_auto)
         {
             if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift))
@@ -666,6 +701,7 @@ public partial class MainWindow : Window
 
     void Surface_MouseUp(object sender, MouseButtonEventArgs e)
     {
+        if (_movingText) { EndMoveText(); PageSurface.ReleaseMouseCapture(); return; }
         if (!_dragging) return;
         _dragging = false;
         PageSurface.ReleaseMouseCapture();
@@ -674,6 +710,7 @@ public partial class MainWindow : Window
 
     void Surface_LostCapture(object sender, MouseEventArgs e)
     {
+        if (_movingText) EndMoveText();
         if (_dragging) { _dragging = false; FinishDrag(); }
     }
 
@@ -798,15 +835,20 @@ public partial class MainWindow : Window
     /// 形を画素に描き込む（1回の「元に戻す」で戻る）。白黒・グレーのページに色を描くときは、先にカラーにする。
     /// multiply=true は半透明（下の文字が見えたまま）。
     /// </summary>
-    void ApplyDraw(string label, Color c, params (Rect bounds, Action<DrawingContext> draw, bool multiply)[] parts)
+    UndoManager.Entry? ApplyDraw(string label, Color c, params (Rect bounds, Action<DrawingContext> draw, bool multiply)[] parts)
+        => ApplyDraw(label, c, null, parts);
+
+    /// <summary>before は描く前に行う画素の変更（直す前の文字を取り除くなど）。変えた範囲を返す。</summary>
+    UndoManager.Entry? ApplyDraw(string label, Color c, Func<UndoManager.Recorder, PageBuffer, PixelRect>? before,
+                                 params (Rect bounds, Action<DrawingContext> draw, bool multiply)[] parts)
     {
-        if (!CanEdit || parts.All(x => x.bounds.IsEmpty)) return;
+        if (!CanEdit || (before == null && parts.All(x => x.bounds.IsEmpty))) return null;
         var s = _s!;
         var rec = s.History.Begin(label);
         bool converted = false;
         try
         {
-            if (PageBuffer.NeedsColor(s.Current!.Kind, c.R, c.G, c.B))
+            if (parts.Any(x => !x.bounds.IsEmpty) && PageBuffer.NeedsColor(s.Current!.Kind, c.R, c.G, c.B))
             {
                 var from = s.CurrentInfo.ColorLabel;
                 s.ConvertCurrentToRgb(rec);
@@ -814,7 +856,7 @@ public partial class MainWindow : Window
                 Log.Info($"{label}: {s.CurrentIndex + 1}ページ目を {from}→カラー");
             }
             var buf = s.Current!;
-            var area = default(PixelRect);
+            var area = before?.Invoke(rec, buf) ?? default;
             foreach (var (bounds, draw, multiply) in parts)
                 if (!bounds.IsEmpty) area = area.Union(Ink.Paint(buf, s.CurrentIndex, rec, bounds, draw, c, multiply));
             s.History.Commit(rec);
@@ -829,34 +871,89 @@ public partial class MainWindow : Window
             MessageDialog.Show(this, label, "描き込めませんでした", "「元に戻す」で、描く前に戻せます。\n" + ex.Message, "OK");
         }
         if (rec.HasChanges) AfterCurrentEdited();
+        return rec.HasChanges ? rec.Entry : null;
     }
 
-    void BeginText(Point px)
+    void BeginText(Point px, string text)
     {
         var tb = new TextBox
         {
             Style = (Style)FindResource("InlineTextBox"),
             MinWidth = 24,
             FontFamily = Ink.DocFont,
+            Text = text,
             ToolTip = "入力欄の外をクリックするか Ctrl+Enter で確定、Esc で取り消し",
         };
         _textBox = tb;
         _textOrigin = px;
         TextLayer.Children.Add(tb);
+
+        // 入力欄の左上の「移動」つまみ：ドラッグで文字を動かす
+        var grip = new Border
+        {
+            Background = (Brush)FindResource("Accent"),
+            CornerRadius = new CornerRadius(4, 4, 0, 0),
+            Padding = new Thickness(6, 1, 7, 2),
+            Cursor = Cursors.SizeAll,
+            ToolTip = "ドラッグして文字を動かします",
+            Child = new TextBlock { Text = "✥ 移動", Foreground = Brushes.White, FontSize = 11.5 },
+        };
+        grip.MouseLeftButtonDown += (_, e) =>
+        {
+            _movingText = true;
+            _moveStartPx = Overlay.ToPixel(e.GetPosition(PageSurface));
+            _moveStartOrigin = _textOrigin;
+            grip.CaptureMouse();
+            e.Handled = true;
+        };
+        grip.MouseMove += (_, e) => { if (_movingText) MoveTextTo(Overlay.ToPixel(e.GetPosition(PageSurface))); };
+        grip.MouseLeftButtonUp += (_, e) => { if (_movingText) { EndMoveText(); grip.ReleaseMouseCapture(); e.Handled = true; } };
+        grip.LostMouseCapture += (_, _) => { if (_movingText) EndMoveText(); };
+        _textGrip = grip;
+        TextLayer.Children.Add(grip);
+
         PositionText();
-        Dispatcher.BeginInvoke(() => { tb.Focus(); Keyboard.Focus(tb); }, System.Windows.Threading.DispatcherPriority.Input);
+        Dispatcher.BeginInvoke(() => { tb.Focus(); Keyboard.Focus(tb); tb.CaretIndex = tb.Text.Length; }, System.Windows.Threading.DispatcherPriority.Input);
         UpdateUi();
     }
 
-    /// <summary>入力欄を、仕上がりと同じ位置・大きさ・色にする。</summary>
+    void MoveTextTo(Point px)
+    {
+        if (_textBox == null || _s?.Current == null) return;
+        var o = new Point(_moveStartOrigin.X + px.X - _moveStartPx.X, _moveStartOrigin.Y + px.Y - _moveStartPx.Y);
+        // ページの外に出してしまわないよう、左上はページの中に
+        var b = _s.Current.Bounds;
+        _textOrigin = new Point(Math.Clamp(o.X, 0, b.Width - 1), Math.Clamp(o.Y, 0, b.Height - 1));
+        PositionText();
+    }
+
+    void EndMoveText()
+    {
+        _movingText = false;
+        if (_textBox is { } tb) Dispatcher.BeginInvoke(() => { tb.Focus(); Keyboard.Focus(tb); }, System.Windows.Threading.DispatcherPriority.Input);
+    }
+
+    /// <summary>入力欄を、仕上がりと同じ位置・大きさ・色・行間にする。</summary>
     void PositionText()
     {
         if (_textBox == null || _s?.Current == null) return;
         var p = _s.CurrentInfo;
         double sx = PageSurface.Width / p.Width, sy = PageSurface.Height / p.Height;
         if (double.IsNaN(sx) || double.IsNaN(sy)) return;
+        bool bold = TextBold.IsChecked == true;
         _textBox.FontSize = Math.Max(1, Ink.PtToPx(p, TextSize.Value) * sy);
-        _textBox.FontWeight = TextBold.IsChecked == true ? FontWeights.Bold : FontWeights.Normal;
+        _textBox.FontWeight = bold ? FontWeights.Bold : FontWeights.Normal;
+        double ls = TextLineSpacing.Value;
+        if (Math.Abs(ls - 1) > 0.001)
+        {
+            TextBlock.SetLineStackingStrategy(_textBox, LineStackingStrategy.BlockLineHeight);
+            TextBlock.SetLineHeight(_textBox, Math.Max(1, Ink.NormalLineHeightPx(p, TextSize.Value, bold) * ls * sy));
+        }
+        else
+        {
+            _textBox.ClearValue(TextBlock.LineStackingStrategyProperty);
+            _textBox.ClearValue(TextBlock.LineHeightProperty);
+        }
         var c = _inkColor[Tool.Text];
         _textBox.Foreground = new SolidColorBrush(c);
         _textBox.CaretBrush = new SolidColorBrush(c);
@@ -865,27 +962,125 @@ public partial class MainWindow : Window
         var first = _textBox.GetRectFromCharacterIndex(0);
         double ox = first.IsEmpty || double.IsInfinity(first.X) ? 2 : first.X;
         double oy = first.IsEmpty || double.IsInfinity(first.Y) ? 0 : first.Y;
-        Canvas.SetLeft(_textBox, _textOrigin.X * sx - ox);
-        Canvas.SetTop(_textBox, _textOrigin.Y * sy - oy);
+        double left = _textOrigin.X * sx - ox, top = _textOrigin.Y * sy - oy;
+        Canvas.SetLeft(_textBox, left);
+        Canvas.SetTop(_textBox, top);
+        if (_textGrip != null)
+        {
+            _textGrip.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            Canvas.SetLeft(_textGrip, left - 3);
+            double gh = _textGrip.DesiredSize.Height;
+            // ページの上端では隠れるので、入力欄の下に出す
+            Canvas.SetTop(_textGrip, top - 3 - gh >= 0 ? top - 3 - gh : top + _textBox.ActualHeight + 3);
+        }
     }
 
-    /// <summary>入力中の文字を画像に描き込む。</summary>
+    /// <summary>今のページで、px の位置にある、直せる文字（新しいものが優先）。</summary>
+    bool HitText(Point px, out UndoManager.Entry? entry, out TextItem? item)
+    {
+        entry = null; item = null;
+        if (_s?.Current == null) return false;
+        var p = _s.CurrentInfo;
+        double pad = Ink.MmToPx(p, 1);
+        int best = -1;
+        foreach (var (e, t) in _textItems)
+        {
+            if (t.Page != _s.CurrentIndex) continue;
+            var r = t.Bounds;
+            r.Inflate(pad * Ink.XScale(p), pad);
+            if (!r.Contains(px)) continue;
+            int i = _s.History.IndexOf(e);
+            if (i <= best) continue;
+            // 直したあとの文字があれば、古い方はもう無い
+            if (_textReplaces.Any(kv => kv.Value == e && _s.History.IsApplied(kv.Key))) continue;
+            best = i; entry = e; item = t;
+        }
+        return entry != null;
+    }
+
+    /// <summary>書いた文字を画像から取り除いて、入力欄に戻す。できなければ false。</summary>
+    bool LiftText(UndoManager.Entry entry, TextItem item)
+    {
+        var s = _s!;
+        if (s.History.ChangedAfter(entry, item.Page))
+        {
+            FlashStatus("この文字の上に後から書き込み・消去をしたため、直せません（元に戻すと直せます）");
+            return false;
+        }
+        var rec = s.History.Begin("文字の編集");
+        var area = s.History.RestoreBefore(entry, item.Page, s.Current!, rec);
+        UpdateView(area);
+        _liftEntry = entry;
+        _liftRec = rec;
+        // 設定をその文字に合わせる
+        _syncing = true;
+        try
+        {
+            TextSize.Value = item.SizePt;
+            TextLineSpacing.Value = item.LineSpacing;
+            TextBold.IsChecked = item.Bold;
+            _inkColor[Tool.Text] = item.Color;
+        }
+        finally { _syncing = false; }
+        TextSize_ValueChanged(this, null!);
+        TextLineSpacing_ValueChanged(this, null!);
+        UpdateDrawPanel();
+        BeginText(item.Origin, item.Text);
+        return true;
+    }
+
+    /// <summary>取り除いていた文字を画像に戻す（直すのをやめたとき・確定の直前）。</summary>
+    void UnliftText()
+    {
+        if (_liftRec == null) return;
+        var area = _liftRec.Revert(_s!.CurrentIndex, _s.Current!);
+        _liftRec = null;
+        UpdateView(area);
+    }
+
+    /// <summary>入力中の文字を画像に描き込む。書いた文字を直していたときは、元の文字と入れ替える。</summary>
     void CommitText()
     {
         if (_textBox == null) return;
         var text = _textBox.Text.Replace("\r\n", "\n").Replace('\r', '\n').TrimEnd();
-        CancelText();
-        if (string.IsNullOrWhiteSpace(text) || !CanEdit) return;
+        var liftEntry = _liftEntry;
+        var old = liftEntry != null ? _textItems.GetValueOrDefault(liftEntry) : null;
+        var origin = _textOrigin;
+        CancelText();   // 取り除いていた文字は、いったん元に戻る
+        if (!CanEdit) return;
+        if (old == null && string.IsNullOrWhiteSpace(text)) return;
         var p = _s!.CurrentInfo;
-        var (bounds, draw) = Ink.Text(p, text, _textOrigin, TextSize.Value, TextBold.IsChecked == true);
-        ApplyDraw("文字入れ", _inkColor[Tool.Text], (bounds, draw, false));
+        double size = TextSize.Value, ls = TextLineSpacing.Value;
+        bool bold = TextBold.IsChecked == true;
+        var color = _inkColor[Tool.Text];
+        if (old != null && old.Text == text && old.Origin == origin && old.SizePt == size && old.Bold == bold && old.Color == color && Math.Abs(old.LineSpacing - ls) < 0.001)
+            return;   // 何も変えていない
+
+        var (bounds, draw) = string.IsNullOrWhiteSpace(text) ? (Rect.Empty, (Action<DrawingContext>)(_ => { })) : Ink.Text(p, text, origin, size, bold, ls);
+        string label = old == null ? "文字入れ"
+                     : bounds.IsEmpty ? "文字の削除"
+                     : old.Text == text && old.SizePt == size && old.Bold == bold && old.Color == color && Math.Abs(old.LineSpacing - ls) < 0.001 ? "文字の移動"
+                     : "文字の編集";
+        int page = _s.CurrentIndex;
+        var hist = _s.History;
+        Func<UndoManager.Recorder, PageBuffer, PixelRect>? before = liftEntry == null ? null
+            : (rec, buf) => hist.ChangedAfter(liftEntry, page) ? default : hist.RestoreBefore(liftEntry, page, buf, rec);
+        var entry = ApplyDraw(label, color, before, (bounds, draw, false));
+        if (entry == null) return;
+        if (!bounds.IsEmpty) _textItems[entry] = new TextItem(page, text, origin, size, bold, color, ls, bounds);
+        if (liftEntry != null) _textReplaces[entry] = liftEntry;
     }
 
     void CancelText()
     {
         if (_textBox == null) return;
+        _movingText = false;
         _textBox = null;
+        _textGrip = null;
         TextLayer.Children.Clear();
+        if (_s?.Current != null) UnliftText();
+        _liftRec = null;
+        _liftEntry = null;
         UpdateUi();
     }
 
@@ -981,8 +1176,8 @@ public partial class MainWindow : Window
             Tool.Pen => "線は半透明です。下の文字は見えたままです。Shift キーを押しながらドラッグすると直線になります。",
             Tool.Rect => "ページ上をドラッグして四角を描きます。" + (RectFill.IsChecked == true ? "中は半透明で塗ります。" : ""),
             _ => _textBox != null
-                ? "入力欄の外をクリックするか Ctrl+Enter で確定します。Esc で取り消します。"
-                : "文字を入れたい所をクリックして入力します。Enter で改行できます。",
+                ? "入力欄の外をクリックするか Ctrl+Enter で確定します。Esc で取り消します。左上の「移動」をドラッグすると動かせます。"
+                : "文字を入れたい所をクリックして入力します。Enter で改行できます。書いた文字はクリックで直せて、ドラッグで動かせます（保存するまで）。",
         };
         SyncColorSwatches();
 
@@ -1006,6 +1201,12 @@ public partial class MainWindow : Window
     void TextSize_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (TextSizeText != null) TextSizeText.Text = $"{TextSize.Value:0} pt";
+        PositionText();
+    }
+
+    void TextLineSpacing_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (TextLineSpacingText != null) TextLineSpacingText.Text = $"{TextLineSpacing.Value:0.0} 倍";
         PositionText();
     }
 

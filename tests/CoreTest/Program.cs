@@ -226,6 +226,50 @@ Console.WriteLine("--- グレーに灰色・黒で描く");
     Check(b.Data[0] > 100 && b.Data[0] < 160, $"半分の濃さで重なる（{b.Data[0]}）");
 }
 
+// 書いた文字を直す：その文字で変えた範囲だけを、書く前の画素に戻す
+Console.WriteLine("--- 書いた文字を取り除く（直す・動かす）");
+{
+    using var s = new EditSession(TiffFile.Open(g4));
+    var b = s.LoadPage(0);
+    int tx = Px(30, 400) + 2, ty = Px(75, 400) + 2;            // 元からある黒い文字
+    b.FillWhite(PixelRect.FromLTRB(tx + 30, ty - 5, tx + 160, ty + 130));   // 書き込む所を白地にしておく（記録しない）
+    bool orig = b.IsDark(tx, ty);
+    // 黒い「文字」を、元の文字のすぐ右（同じタイル）に書く
+    var t1 = new PixelRect(tx + 40, ty, 30, 20); var c1 = new byte[600]; Array.Fill(c1, (byte)255);
+    var rec = s.History.Begin("文字入れ"); rec.Touch(0, b, t1); b.Blend(t1, c1, 0, 0, 0, false); s.History.Commit(rec);
+    var textEntry = rec.Entry;
+    Check(b.IsDark(tx + 50, ty + 5) && !s.History.ChangedAfter(textEntry, 0), "書いた直後は取り除ける");
+    // 取り除いて、取りやめる
+    var lift = s.History.Begin("文字の編集");
+    s.History.RestoreBefore(textEntry, 0, b, lift);
+    Check(!b.IsDark(tx + 50, ty + 5) && b.IsDark(tx, ty) == orig, "取り除くと白に戻り、元の文字は残る");
+    lift.Revert(0, b);
+    Check(b.IsDark(tx + 50, ty + 5), "取りやめると文字が戻る");
+    // 離れた所（同じタイル内）に黄色のペン：ページがカラーになっても取り除ける
+    var rec2 = s.History.Begin("ペン"); s.ConvertCurrentToRgb(rec2); b = s.Current!;
+    var pr = new PixelRect(tx + 120, ty, 20, 20); var pc = new byte[400]; Array.Fill(pc, (byte)255);
+    rec2.Touch(0, b, pr); b.Blend(pr, pc, 255, 214, 0, true); s.History.Commit(rec2);
+    Check(!s.History.ChangedAfter(textEntry, 0), "重ならない書き込みの後でも取り除ける");
+    // 動かす：取り除いて別の所に書く（1回の操作）
+    var mv = s.History.Begin("文字の移動");
+    s.History.RestoreBefore(textEntry, 0, b, mv);
+    var t2 = new PixelRect(tx + 40, ty + 100, 30, 20);
+    mv.Touch(0, b, t2); b.Blend(t2, c1, 0, 0, 0, false); s.History.Commit(mv);
+    int yi = (ty * b.Width + tx + 125) * 3;
+    Check(!b.IsDark(tx + 50, ty + 5) && b.IsDark(tx + 50, ty + 105) && b.Data[yi + 1] == 214 && b.IsDark(tx, ty) == orig,
+          "動かすと元の場所は白、新しい場所に文字、ペンと元の文字はそのまま");
+    s.ApplyHistory(false);
+    Check(s.Current!.IsDark(tx + 50, ty + 5) && !s.Current.IsDark(tx + 50, ty + 105), "元に戻すと元の場所に戻る");
+    // 文字に重ねて消しゴム → もう取り除けない
+    var er = s.History.Begin("消しゴム"); var ebox = new PixelRect(tx + 45, ty, 10, 10);
+    er.Touch(0, s.Current, ebox); s.Current.FillWhite(ebox); s.History.Commit(er);
+    Check(s.History.ChangedAfter(textEntry, 0), "上から消しゴムを使うと取り除けない");
+    s.ApplyHistory(false);
+    Check(!s.History.ChangedAfter(textEntry, 0), "消しゴムを元に戻すとまた取り除ける");
+    s.ApplyHistory(false); s.ApplyHistory(false);
+    Check(!s.History.IsApplied(textEntry) && s.History.ChangedAfter(textEntry, 0), "文字入れを元に戻すと取り除けない");
+}
+
 Console.WriteLine(failures == 0 ? "すべてOK" : $"{failures}件 NG");
 return failures == 0 ? 0 : 1;
 
